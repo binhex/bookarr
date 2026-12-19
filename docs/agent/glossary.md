@@ -49,3 +49,11 @@ path.
 
 **Missing book**:
 An IRC search result for an author detected in a library path that does not match any owned book.
+
+**Generated config**:
+The YAML configuration file written with all built-in default options when the target configuration file does not exist.
+_Avoid_: template config, bootstrap config
+
+**IRC nickname**:
+The nickname Bookarr registers with an IRC network when connecting; defaults to `bookarr`.
+_Avoid_: client nick, login name
