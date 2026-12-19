@@ -1,0 +1,51 @@
+# Bookarr
+
+Bookarr is a command-line tool that finds and downloads e-books over IRC (XDCC) and maintains
+existing e-book libraries.
+
+## Language
+
+**Bookarr**:
+The CLI application that searches IRC channels for e-books and downloads them.
+
+**Search mode**:
+The operating mode where the user supplies comma-separated author names and/or book titles and
+Bookarr downloads matching books.
+_Avoid_: query mode, by-author mode
+
+**Backlog mode**:
+The operating mode where the user supplies comma-separated library paths and Bookarr detects each
+library's authors and existing books, then downloads missing books for those authors.
+_Avoid_: scan mode, sync mode, missing mode
+
+**Library path**:
+A directory containing an existing collection of e-book files that Bookarr scans in backlog mode.
+Each library path is evaluated independently for authors and owned books.
+
+**Search bot**:
+An automated bot in an IRC channel that answers a trigger command with e-book results.
+_Avoid_: search engine, indexer
+
+**Pack**:
+A single downloadable file offered by an IRC XDCC bot, identified by its bot and pack number.
+_Avoid_: offer, listing, file request
+
+**Candidate**:
+A parsed search-bot reply line describing a pack offered by a bot, including bot, pack number and
+book details.
+_Avoid_: result line, hit
+
+**Pending download**:
+A pack recorded in the database as planned or attempted but not yet completed.
+_Avoid_: queued item, job
+
+**Normalized match**:
+Equality of two titles or authors after case, punctuation and common formatting differences are
+removed.
+
+**Owned book**:
+An IRC search result whose normalized title and author match a book already present in a library
+path.
+
+**Missing book**:
+An IRC search result for an author detected in a library path that does not match any owned book.
