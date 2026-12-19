@@ -1,0 +1,698 @@
+"""Configuration loading, merging and validation for Bookarr."""
+
+from __future__ import annotations
+
+import copy
+import math
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import yaml
+from apscheduler.triggers.cron import CronTrigger
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from typing import Any
+
+
+_DEFAULT_PORT = 6667
+_DEFAULT_SEARCH_COMMAND = "@search {query}"
+_VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR"})
+
+_DEFAULTS: dict[str, Any] = {
+    "irc": {
+        "nick": "bookarr",
+        "realname": "Bookarr",
+        "allow_private_dcc": False,
+        "networks": {
+            "undernet": {"host": "irc.undernet.org", "port": _DEFAULT_PORT},
+            "irchighway": {"host": "irc.irchighway.net", "port": _DEFAULT_PORT},
+        },
+        "channels": [
+            {
+                "name": "#Bookz",
+                "network": "undernet",
+                "search_command": _DEFAULT_SEARCH_COMMAND,
+                "search_bot": "",
+                "result_pattern": "",
+            },
+            {
+                "name": "#ebooks",
+                "network": "irchighway",
+                "search_command": _DEFAULT_SEARCH_COMMAND,
+                "search_bot": "",
+                "result_pattern": "",
+            },
+        ],
+    },
+    "search": {"output_dir": "downloads"},
+    "wait": {
+        "search_seconds": 10.0,
+        "download_seconds": 10.0,
+        "search_reply_seconds": 30.0,
+        "dcc_offer_seconds": 60.0,
+        "dcc_idle_seconds": 120.0,
+    },
+    "retry": {
+        "pack_retries": 3,
+        "pack_backoff_seconds": 10.0,
+        "join_retries": 3,
+        "join_backoff_seconds": 30.0,
+    },
+    "logging": {"level": "INFO", "path": "logs/bookarr.log"},
+    "database": {"path": "db/Bookarr.db"},
+}
+
+
+class ConfigError(ValueError):
+    """Raised when configuration loading, parsing or validation fails."""
+
+
+@dataclass(frozen=True)
+class NetworkConfig:
+    """IRC network endpoint."""
+
+    host: str
+    port: int = _DEFAULT_PORT
+
+
+@dataclass(frozen=True)
+class ChannelConfig:
+    """IRC channel and its search command settings."""
+
+    name: str
+    network: str
+    search_command: str = _DEFAULT_SEARCH_COMMAND
+    search_bot: str = ""
+    result_pattern: str = ""
+
+
+@dataclass(frozen=True)
+class IrcConfig:
+    """IRC identity, networks, channels and DCC host policy."""
+
+    nick: str
+    realname: str
+    networks: dict[str, NetworkConfig]
+    channels: tuple[ChannelConfig, ...]
+    allow_private_dcc: bool = False
+
+
+@dataclass(frozen=True)
+class SearchConfig:
+    """Search mode output settings."""
+
+    output_dir: Path
+
+
+@dataclass(frozen=True)
+class WaitConfig:
+    """Wait and timeout settings in seconds."""
+
+    search_seconds: float = 10.0
+    download_seconds: float = 10.0
+    search_reply_seconds: float = 30.0
+    dcc_offer_seconds: float = 60.0
+    dcc_idle_seconds: float = 120.0
+
+
+@dataclass(frozen=True)
+class RetryConfig:
+    """Retry counts and backoff bases."""
+
+    pack_retries: int = 3
+    pack_backoff_seconds: float = 10.0
+    join_retries: int = 3
+    join_backoff_seconds: float = 30.0
+
+
+@dataclass(frozen=True)
+class LoggingConfig:
+    """Logging level and log file path."""
+
+    level: str = "INFO"
+    path: Path = Path("logs/bookarr.log")
+
+
+@dataclass(frozen=True)
+class DatabaseConfig:
+    """SQLite database path."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Fully merged and validated application configuration."""
+
+    irc: IrcConfig
+    search: SearchConfig
+    wait: WaitConfig
+    retry: RetryConfig
+    logging: LoggingConfig
+    database: DatabaseConfig
+
+
+@dataclass(frozen=True)
+class ConfigOverrides:
+    """CLI option overrides applied on top of YAML and built-in defaults."""
+
+    database_path: str | None = None
+    log_level: str | None = None
+    log_path: str | None = None
+    search_wait: float | None = None
+    download_wait: float | None = None
+    pack_retries: int | None = None
+    join_retries: int | None = None
+    servers: str | None = None
+    channels: str | None = None
+
+
+def _load_yaml(path: Path) -> dict[str, Any]:
+    """Read and parse a YAML mapping from path."""
+    try:
+        reject_controls(str(path), "configuration path")
+        path = Path(path).expanduser()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError(f"cannot resolve configuration file {path}: {exc}") from exc
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ConfigError(f"cannot read configuration file {path}: {exc}") from exc
+    try:
+        loaded = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, Mapping):
+        raise ConfigError(f"configuration root in {path} must be a mapping")
+    return dict(loaded)
+
+
+def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    """Deep-merge mappings; non-mapping values and lists replace base values."""
+    merged: dict[str, Any] = copy.deepcopy(dict(base))
+    for key, value in override.items():
+        existing = merged.get(key)
+        if isinstance(value, Mapping) and isinstance(existing, dict):
+            merged[key] = _deep_merge(existing, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _as_mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"{name} must be a mapping")
+    return value
+
+
+def _check_keys(mapping: Mapping[str, Any], allowed: set[str], name: str) -> None:
+    unknown = [str(key) for key in mapping if key not in allowed]
+    if unknown:
+        raise ConfigError(f"unknown key(s) in {name}: {', '.join(sorted(unknown))}")
+
+
+def reject_controls(value: str, name: str) -> str:
+    """Reject control characters in a configuration or CLI string value."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ConfigError(f"{name} must not contain control characters")
+    return value
+
+
+def _as_str(value: Any, name: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(f"{name} must be a string")
+    if not value.strip():
+        raise ConfigError(f"{name} must not be empty")
+    return reject_controls(value, name)
+
+
+def _as_text(value: Any, name: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(f"{name} must be a string")
+    return reject_controls(value, name)
+
+
+_NICK_FIRST_SPECIAL = frozenset("[]\\`_^{}|")
+_NICK_SPECIAL = _NICK_FIRST_SPECIAL | {"-"}
+
+
+def validate_nick(value: str, name: str) -> str:
+    if not value:
+        return value
+    first_valid = value[0].isascii() and (value[0].isalpha() or value[0] in _NICK_FIRST_SPECIAL)
+    rest_valid = all(ch.isascii() and (ch.isalnum() or ch in _NICK_SPECIAL) for ch in value[1:])
+    if len(value) > 30 or not first_valid or not rest_valid:
+        raise ConfigError(
+            f"{name} must be a valid IRC nickname (max 30 chars, starts with a letter or special character)"
+        )
+    return value
+
+
+def _validate_channel_name(value: str, name: str) -> str:
+    if not value.startswith("#"):
+        raise ConfigError(f"{name} must start with '#'")
+    if any(ch.isspace() or ch == "," or ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ConfigError(f"{name} must not contain whitespace, commas or control characters")
+    return value
+
+
+def _as_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{name} must be an integer")
+    return int(value)
+
+
+def _as_bool(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{name} must be a boolean")
+    return value
+
+
+def _as_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{name} must be a number")
+    return float(value)
+
+
+def _positive_float(value: Any, name: str) -> float:
+    number = _as_float(value, name)
+    if not math.isfinite(number) or number <= 0:
+        raise ConfigError(f"{name} must be a finite number greater than 0")
+    return number
+
+
+def _non_negative_int(value: Any, name: str) -> int:
+    number = _as_int(value, name)
+    if number < 0:
+        raise ConfigError(f"{name} must be greater than or equal to 0")
+    return number
+
+
+def _non_negative_float(value: Any, name: str) -> float:
+    number = _as_float(value, name)
+    if not math.isfinite(number) or number < 0:
+        raise ConfigError(f"{name} must be a finite number greater than or equal to 0")
+    return number
+
+
+def _validate_port(value: Any, name: str) -> int:
+    port = _as_int(value, name)
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"{name} must be between 1 and 65535")
+    return port
+
+
+def _normalise_log_level(value: Any, name: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(f"{name} must be a string")
+    level = value.strip().upper()
+    if level not in _VALID_LOG_LEVELS:
+        allowed = ", ".join(sorted(_VALID_LOG_LEVELS))
+        raise ConfigError(f"{name} must be one of: {allowed}")
+    return level
+
+
+def _resolve_path(value: Any, name: str, project_root: Path) -> Path:
+    if isinstance(value, Path):
+        reject_controls(str(value), name)
+        try:
+            path = value.expanduser()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ConfigError(f"{name} is not a valid path: {exc}") from exc
+    elif isinstance(value, str):
+        if not value.strip():
+            raise ConfigError(f"{name} must not be empty")
+        reject_controls(value, name)
+        try:
+            path = Path(value).expanduser()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ConfigError(f"{name} is not a valid path: {exc}") from exc
+    else:
+        raise ConfigError(f"{name} must be a path string")
+    return path if path.is_absolute() else project_root / path
+
+
+def _validate_result_pattern(pattern: str, name: str) -> None:
+    if not pattern:
+        return
+    try:
+        compiled = re.compile(pattern)
+    except re.error as exc:
+        raise ConfigError(f"{name} is not a valid regex: {exc}") from exc
+    groups = set(compiled.groupindex)
+    missing = {"pack", "filename"} - groups
+    if missing:
+        raise ConfigError(f"{name} must define named group(s): {', '.join(sorted(missing))}")
+    unsupported = groups - {"pack", "filename", "bot"}
+    if unsupported:
+        raise ConfigError(f"{name} defines unsupported named group(s): {', '.join(sorted(unsupported))}")
+
+
+def _parse_networks(value: Any) -> dict[str, NetworkConfig]:
+    raw = _as_mapping(value, "irc.networks")
+    networks: dict[str, NetworkConfig] = {}
+    for label, entry in raw.items():
+        if not isinstance(label, str) or not label.strip():
+            raise ConfigError("irc.networks labels must be non-empty strings")
+        if any(ch.isspace() or ch == "," or ord(ch) < 32 or ord(ch) == 127 for ch in label):
+            raise ConfigError(f"irc.networks label {label!r} contains unsafe characters")
+        name = f"irc.networks.{label}"
+        entry_map = _as_mapping(entry, name)
+        _check_keys(entry_map, {"host", "port"}, name)
+        if "host" not in entry_map:
+            raise ConfigError(f"{name}.host is required")
+        host = _as_str(entry_map["host"], f"{name}.host")
+        if any(ch.isspace() for ch in host):
+            raise ConfigError(f"{name}.host must not contain whitespace")
+        port = _validate_port(entry_map.get("port", _DEFAULT_PORT), f"{name}.port")
+        networks[label] = NetworkConfig(host=host, port=port)
+    if not networks:
+        raise ConfigError("irc.networks must define at least one network")
+    return networks
+
+
+def _parse_channels_data(value: Any, networks: Mapping[str, NetworkConfig]) -> tuple[ChannelConfig, ...]:
+    if not isinstance(value, list):
+        raise ConfigError("irc.channels must be a list")
+    allowed = {"name", "network", "search_command", "search_bot", "result_pattern"}
+    channels: list[ChannelConfig] = []
+    seen: set[tuple[str, str]] = set()
+    for index, item in enumerate(value):
+        name = f"irc.channels[{index}]"
+        entry = _as_mapping(item, name)
+        _check_keys(entry, allowed, name)
+        if "name" not in entry:
+            raise ConfigError(f"{name}.name is required")
+        if "network" not in entry:
+            raise ConfigError(f"{name}.network is required")
+        channel_name = _validate_channel_name(_as_str(entry["name"], f"{name}.name"), f"{name}.name")
+        network = _as_str(entry["network"], f"{name}.network")
+        if network not in networks:
+            raise ConfigError(f"{name}.network references unknown network {network!r}")
+        channel_key = (network, channel_name.casefold())
+        if channel_key in seen:
+            raise ConfigError(f"{name}.name duplicates channel {channel_name!r} on network {network!r}")
+        seen.add(channel_key)
+        search_command = _as_text(entry.get("search_command", _DEFAULT_SEARCH_COMMAND), f"{name}.search_command")
+        if not search_command.strip():
+            search_command = ""
+        search_bot = validate_nick(_as_text(entry.get("search_bot", ""), f"{name}.search_bot"), f"{name}.search_bot")
+        result_pattern = _as_text(entry.get("result_pattern", ""), f"{name}.result_pattern")
+        _validate_result_pattern(result_pattern, f"{name}.result_pattern")
+        channels.append(ChannelConfig(channel_name, network, search_command, search_bot, result_pattern))
+    if not channels:
+        raise ConfigError("irc.channels must define at least one channel")
+    return tuple(channels)
+
+
+def _parse_irc(value: Any) -> IrcConfig:
+    section = _as_mapping(value, "irc")
+    _check_keys(section, {"nick", "realname", "networks", "channels", "allow_private_dcc"}, "irc")
+    nick = validate_nick(_as_str(section.get("nick"), "irc.nick"), "irc.nick")
+    realname = _as_str(section.get("realname"), "irc.realname")
+    allow_private_dcc = _as_bool(section.get("allow_private_dcc", False), "irc.allow_private_dcc")
+    networks = _parse_networks(section.get("networks"))
+    channels = _parse_channels_data(section.get("channels"), networks)
+    return IrcConfig(
+        nick=nick,
+        realname=realname,
+        networks=networks,
+        channels=channels,
+        allow_private_dcc=allow_private_dcc,
+    )
+
+
+def _parse_search(value: Any, project_root: Path) -> SearchConfig:
+    section = _as_mapping(value, "search")
+    _check_keys(section, {"output_dir"}, "search")
+    output_dir = _resolve_path(section.get("output_dir"), "search.output_dir", project_root)
+    return SearchConfig(output_dir=output_dir)
+
+
+def _parse_wait(value: Any) -> WaitConfig:
+    section = _as_mapping(value, "wait")
+    keys = ("search_seconds", "download_seconds", "search_reply_seconds", "dcc_offer_seconds", "dcc_idle_seconds")
+    _check_keys(section, set(keys), "wait")
+    values = [_positive_float(section.get(key), f"wait.{key}") for key in keys]
+    return WaitConfig(*values)
+
+
+def _parse_retry(value: Any) -> RetryConfig:
+    section = _as_mapping(value, "retry")
+    _check_keys(
+        section,
+        {"pack_retries", "pack_backoff_seconds", "join_retries", "join_backoff_seconds"},
+        "retry",
+    )
+    pack_retries = _non_negative_int(section.get("pack_retries"), "retry.pack_retries")
+    pack_backoff = _non_negative_float(section.get("pack_backoff_seconds"), "retry.pack_backoff_seconds")
+    join_retries = _non_negative_int(section.get("join_retries"), "retry.join_retries")
+    join_backoff = _non_negative_float(section.get("join_backoff_seconds"), "retry.join_backoff_seconds")
+    return RetryConfig(
+        pack_retries=pack_retries,
+        pack_backoff_seconds=pack_backoff,
+        join_retries=join_retries,
+        join_backoff_seconds=join_backoff,
+    )
+
+
+def _parse_logging(value: Any, project_root: Path) -> LoggingConfig:
+    section = _as_mapping(value, "logging")
+    _check_keys(section, {"level", "path"}, "logging")
+    level = _normalise_log_level(section.get("level"), "logging.level")
+    path = _resolve_path(section.get("path"), "logging.path", project_root)
+    return LoggingConfig(level=level, path=path)
+
+
+def _parse_database(value: Any, project_root: Path) -> DatabaseConfig:
+    section = _as_mapping(value, "database")
+    _check_keys(section, {"path"}, "database")
+    path = _resolve_path(section.get("path"), "database.path", project_root)
+    return DatabaseConfig(path=path)
+
+
+def _parse_config(merged: Mapping[str, Any], project_root: Path) -> AppConfig:
+    _check_keys(merged, {"irc", "search", "wait", "retry", "logging", "database"}, "config")
+    return AppConfig(
+        irc=_parse_irc(merged.get("irc")),
+        search=_parse_search(merged.get("search"), project_root),
+        wait=_parse_wait(merged.get("wait")),
+        retry=_parse_retry(merged.get("retry")),
+        logging=_parse_logging(merged.get("logging"), project_root),
+        database=_parse_database(merged.get("database"), project_root),
+    )
+
+
+def parse_csv_list(value: str) -> list[str]:
+    """Split a comma-separated string into trimmed, non-empty entries."""
+    if not isinstance(value, str):
+        raise ConfigError("comma-separated value must be a string")
+    if not value.strip():
+        raise ConfigError("comma-separated value must not be empty")
+    entries = [entry.strip() for entry in value.split(",")]
+    if any(not entry for entry in entries):
+        raise ConfigError("comma-separated value contains an empty entry")
+    return [reject_controls(entry, "comma-separated value") for entry in entries]
+
+
+def _parse_port(port_text: str, entry: str) -> int:
+    port_text = port_text.strip()
+    if not port_text.isascii() or not port_text.isdigit() or len(port_text) > 5:
+        raise ConfigError(f"network entry {entry!r} has an invalid port")
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise ConfigError(f"network entry {entry!r} has an invalid port") from exc
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"network entry {entry!r} has an invalid port")
+    return port
+
+
+def _parse_host_port(host_port: str, entry: str) -> NetworkConfig:
+    host, sep, port_text = host_port.partition(":")
+    host = host.strip()
+    if not host:
+        raise ConfigError(f"network entry {entry!r} has an empty host")
+    if any(ch.isspace() for ch in host):
+        raise ConfigError(f"network entry {entry!r} has a host with whitespace")
+    port = _parse_port(port_text, entry) if sep else _DEFAULT_PORT
+    return NetworkConfig(host=host, port=port)
+
+
+def _split_server_entry(entry: str) -> tuple[str, str]:
+    if "=" not in entry:
+        return "default", entry
+    label, _, host_port = entry.partition("=")
+    if "=" in host_port:
+        raise ConfigError(f"invalid network entry {entry!r}")
+    label = label.strip()
+    host_port = host_port.strip()
+    if not label:
+        raise ConfigError(f"network entry {entry!r} has an empty label")
+    if any(ch.isspace() or ch == "," for ch in label):
+        raise ConfigError(f"network entry {entry!r} has an invalid label")
+    return label, host_port
+
+
+def parse_servers(spec: str) -> dict[str, NetworkConfig]:
+    """Parse a --servers specification into a network map."""
+    servers: dict[str, NetworkConfig] = {}
+    for entry in parse_csv_list(spec):
+        label, host_port = _split_server_entry(entry)
+        if label in servers:
+            raise ConfigError(f"duplicate network label {label!r}")
+        servers[label] = _parse_host_port(host_port, entry)
+    return servers
+
+
+def _resolve_channel_network(entry: str, networks: Mapping[str, NetworkConfig]) -> tuple[str, str]:
+    if "@" in entry:
+        name, _, network = entry.partition("@")
+        name = name.strip()
+        network = network.strip()
+        if not network:
+            raise ConfigError(f"channel entry {entry!r} has an empty network")
+        if network not in networks:
+            raise ConfigError(f"channel entry {entry!r} references unknown network {network!r}")
+        return name, network
+    if "default" in networks:
+        return entry, "default"
+    if len(networks) == 1:
+        return entry, next(iter(networks))
+    raise ConfigError(f"channel entry {entry!r} has no network and no default network exists")
+
+
+def _channel_for(name: str, network: str, defaults: Sequence[ChannelConfig]) -> ChannelConfig:
+    folded = name.casefold()
+    exact = next(
+        (channel for channel in defaults if channel.name.casefold() == folded and channel.network == network),
+        None,
+    )
+    if exact is not None:
+        return exact
+    named = next((channel for channel in defaults if channel.name.casefold() == folded), None)
+    if named is not None:
+        return replace(named, network=network)
+    return ChannelConfig(name, network)
+
+
+def parse_channels(
+    spec: str,
+    networks: Mapping[str, NetworkConfig],
+    defaults: Sequence[ChannelConfig],
+) -> tuple[ChannelConfig, ...]:
+    """Parse a --channels specification into channel configurations."""
+    channels: list[ChannelConfig] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in parse_csv_list(spec):
+        name, network = _resolve_channel_network(entry, networks)
+        _validate_channel_name(name, f"channel name {name!r}")
+        key = (network, name.casefold())
+        if key in seen:
+            raise ConfigError(f"duplicate channel entry {entry!r}")
+        seen.add(key)
+        channels.append(_channel_for(name, network, defaults))
+    return tuple(channels)
+
+
+def validate_cron(expression: str) -> None:
+    """Validate a five-field crontab expression."""
+    if not isinstance(expression, str) or not expression.strip():
+        raise ConfigError("cron expression must be a non-empty string")
+    try:
+        CronTrigger.from_crontab(expression)
+    except ValueError as exc:
+        raise ConfigError(f"invalid cron expression {expression!r}: {exc}") from exc
+
+
+def _override_irc(cfg: AppConfig, overrides: ConfigOverrides) -> IrcConfig:
+    networks = cfg.irc.networks
+    if overrides.servers is not None:
+        networks = parse_servers(overrides.servers)
+    channels = cfg.irc.channels
+    if overrides.channels is not None:
+        channels = parse_channels(overrides.channels, networks, cfg.irc.channels)
+    elif overrides.servers is not None:
+        for channel in channels:
+            if channel.network not in networks:
+                raise ConfigError(f"channel {channel.name!r} references unknown network {channel.network!r}")
+    return IrcConfig(
+        nick=cfg.irc.nick,
+        realname=cfg.irc.realname,
+        networks=networks,
+        channels=channels,
+        allow_private_dcc=cfg.irc.allow_private_dcc,
+    )
+
+
+def _override_wait(cfg: AppConfig, overrides: ConfigOverrides) -> WaitConfig:
+    search_seconds = cfg.wait.search_seconds
+    if overrides.search_wait is not None:
+        search_seconds = _positive_float(overrides.search_wait, "search_wait")
+    download_seconds = cfg.wait.download_seconds
+    if overrides.download_wait is not None:
+        download_seconds = _positive_float(overrides.download_wait, "download_wait")
+    return replace(cfg.wait, search_seconds=search_seconds, download_seconds=download_seconds)
+
+
+def _override_retry(cfg: AppConfig, overrides: ConfigOverrides) -> RetryConfig:
+    pack_retries = cfg.retry.pack_retries
+    if overrides.pack_retries is not None:
+        pack_retries = _non_negative_int(overrides.pack_retries, "pack_retries")
+    join_retries = cfg.retry.join_retries
+    if overrides.join_retries is not None:
+        join_retries = _non_negative_int(overrides.join_retries, "join_retries")
+    return replace(cfg.retry, pack_retries=pack_retries, join_retries=join_retries)
+
+
+def _override_logging(cfg: AppConfig, overrides: ConfigOverrides, project_root: Path) -> LoggingConfig:
+    level = cfg.logging.level
+    if overrides.log_level is not None:
+        level = _normalise_log_level(overrides.log_level, "log_level")
+    path = cfg.logging.path
+    if overrides.log_path is not None:
+        path = _resolve_path(overrides.log_path, "log_path", project_root)
+    return LoggingConfig(level=level, path=path)
+
+
+def _override_database(cfg: AppConfig, overrides: ConfigOverrides, project_root: Path) -> DatabaseConfig:
+    if overrides.database_path is None:
+        return cfg.database
+    return DatabaseConfig(path=_resolve_path(overrides.database_path, "database_path", project_root))
+
+
+def _apply_overrides(cfg: AppConfig, overrides: ConfigOverrides, project_root: Path) -> AppConfig:
+    return AppConfig(
+        irc=_override_irc(cfg, overrides),
+        search=cfg.search,
+        wait=_override_wait(cfg, overrides),
+        retry=_override_retry(cfg, overrides),
+        logging=_override_logging(cfg, overrides, project_root),
+        database=_override_database(cfg, overrides, project_root),
+    )
+
+
+def load_config(
+    config_path: str | None,
+    *,
+    project_root: Path,
+    overrides: ConfigOverrides | None = None,
+) -> AppConfig:
+    """Load configuration from YAML, built-in defaults and CLI overrides."""
+    root = Path(project_root)
+    if config_path is not None:
+        data = _load_yaml(Path(config_path))
+    else:
+        default_path = root / "configs" / "bookarr.yaml"
+        data = _load_yaml(default_path) if default_path.exists() else {}
+    merged = _deep_merge(_DEFAULTS, data)
+    cfg = _parse_config(merged, root)
+    if overrides is not None:
+        cfg = _apply_overrides(cfg, overrides, root)
+    return cfg

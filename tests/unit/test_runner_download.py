@@ -1,0 +1,507 @@
+"""Unit tests for Bookarr runner destination naming and single-candidate downloads."""
+
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from bookarr.config import load_config
+from bookarr.db import PackRepository, PackSpec
+from bookarr.events import ChannelKick, IrcMessage
+from bookarr.queue import RequestPacer
+from bookarr.runner import PackResult, download_candidate, resolve_destination
+from bookarr.search import Candidate
+from bookarr.xdcc import DccOffer
+from tests.fakes import FakeIrcGateway
+
+pytestmark = pytest.mark.unit
+
+
+class FakeTime:
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def clock(self):
+        return self.now
+
+    def sleeper(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def candidate(**overrides: Any) -> Candidate:
+    values: dict[str, Any] = {
+        "network": "undernet",
+        "channel": "#Bookz",
+        "bot": "bot1",
+        "pack_number": 101,
+        "filename": "Author - Title.epub",
+        "title": "Title",
+        "author": "Author",
+    }
+    values.update(overrides)
+    return Candidate(**values)
+
+
+def make_env(tmp_path):
+    cfg = load_config(None, project_root=tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    repo = PackRepository(cfg.database.path)
+    repo.initialize()
+    ft = FakeTime()
+    pacer = RequestPacer(cfg.wait, clock=ft.clock, sleeper=ft.sleeper)
+    return cfg, irc, repo, pacer, ft
+
+
+def test_resolve_destination():
+    out = Path("/out")
+    assert (
+        resolve_destination(mode="search", author="Author", title="Title: 1", extension=".epub", output_dir=out)
+        == out / "Author - Title_ 1.epub"
+    )
+    assert (
+        resolve_destination(mode="search", author=None, title="Title", extension="epub", output_dir=out)
+        == out / "Unknown Author - Title.epub"
+    )
+    assert resolve_destination(
+        mode="backlog", author=None, title="Title", extension=".epub", output_dir=out, author_dir=Path("/lib/Author")
+    ) == Path("/lib/Author/Title.epub")
+
+
+def test_resolve_destination_backlog_requires_author_dir():
+    with pytest.raises(ValueError):
+        resolve_destination(mode="backlog", author="Author", title="Title", extension=".epub", output_dir=Path("/out"))
+
+
+def test_resolve_destination_lowercases_extension():
+    assert resolve_destination(
+        mode="search", author="Author", title="Title", extension="EPUB", output_dir=Path("/out")
+    ) == Path("/out/Author - Title.epub")
+
+
+def test_download_candidate_success_metadata_naming(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "\x01DCC SEND raw.epub 2130706433 5000 4\x01")
+    )
+
+    def fake_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Meta Author", "Meta Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result == PackResult(True, tmp_path / "downloads" / "Meta Author - Meta Title.epub")
+    assert result.destination_path is not None
+    assert result.destination_path.read_bytes() == b"data"
+    assert repo.is_completed(network="undernet", channel="#Bookz", bot="bot1", pack_number=101)
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+
+
+def test_download_candidate_existing_destination_is_not_overwritten(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND x.epub 127.0.0.1 5000 4")
+    )
+    dest_dir = tmp_path / "downloads"
+    dest_dir.mkdir()
+    existing = dest_dir / "Meta Author - Meta Title.epub"
+    existing.write_bytes(b"original")
+
+    def fake_download(offer, dest, idle):
+        p = dest / ".tmp.part"
+        p.write_bytes(b"new")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=dest_dir,
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Meta Author", "Meta Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.skipped and existing.read_bytes() == b"original"
+    assert not any(p.suffix == ".part" for p in dest_dir.iterdir())
+
+
+def test_download_candidate_retries_with_backoff_then_fails(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(cfg, wait=replace(cfg.wait, download_seconds=1, dcc_offer_seconds=0.5))
+    irc.script = lambda n, t, text: None
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=lambda o, d, i: Path("unused"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success and result.error is not None
+    assert len(irc.sent) == 4
+    assert ft.sleeps.count(10.0) == 1 and ft.sleeps.count(20.0) == 1 and ft.sleeps.count(40.0) == 1
+
+
+def test_download_candidate_skips_completed_pack(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    rec = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Author - Title.epub", "Author", "Title"))
+    done = tmp_path / "done.epub"
+    done.write_bytes(b"x")
+    repo.mark_completed(rec.id, done)
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path,
+        mode="search",
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.destination_path == tmp_path / "done.epub" and irc.sent == []
+
+
+def test_download_candidate_metadata_failure_and_extension_fallback(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    def broken_metadata(path):
+        raise RuntimeError("boom")
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=broken_metadata,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result == PackResult(True, tmp_path / "downloads" / "Author - Title.epub")
+
+
+def test_download_candidate_ignores_unrelated_events_before_offer(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+
+    def on_send(network, target, text):
+        if text == "xdcc send #101":
+            irc.events.append(ChannelKick("undernet", "#Bookz"))
+            irc.events.append(IrcMessage("undernet", "otherbot", "bookarr", "DCC SEND bad.epub 127.0.0.1 5000 4"))
+            irc.events.append(IrcMessage("irchighway", "bot1", "bookarr", "DCC SEND bad.epub 127.0.0.1 5000 4"))
+            irc.events.append(IrcMessage("undernet", "bot1", "bookarr", "not a dcc line"))
+            irc.events.append(IrcMessage("undernet", "bot1", "bookarr", "DCC SEND good.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result == PackResult(True, tmp_path / "downloads" / "Author - Title.epub")
+
+
+def test_download_candidate_cleans_temp_when_placement_fails(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    created: list[Path] = []
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"data")
+        created.append(path)
+        return path
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="backlog",
+        author_dir=None,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert created and not created[0].exists()
+
+
+def test_resolve_destination_sanitizes_extension():
+    out = Path("/out")
+    assert (
+        resolve_destination(mode="search", author="Author", title="Title", extension=".epub*", output_dir=out)
+        == out / "Author - Title"
+    )
+    assert (
+        resolve_destination(mode="search", author="Author", title="Title", extension=".epub", output_dir=out)
+        == out / "Author - Title.epub"
+    )
+
+
+def test_download_candidate_uses_safe_extension(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub* 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+
+
+def test_download_candidate_drains_stale_dcc_offer_before_request(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.events.append(IrcMessage("undernet", "bot1", "bookarr", "DCC SEND stale.epub 127.0.0.1 5000 4"))
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND fresh.epub 127.0.0.1 5000 4")
+    )
+    seen: list[str] = []
+
+    def fake_download(offer, dest, idle):
+        seen.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp"
+        path.write_bytes(b"data")
+        return path
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+    assert seen == ["fresh.epub"]
+
+
+def test_download_candidate_cleans_temp_on_keyboard_interrupt(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    created: list[Path] = []
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"data")
+        created.append(path)
+        return path
+
+    def interrupted_metadata(path):
+        raise KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        download_candidate(
+            candidate(),
+            config=cfg,
+            irc=irc,
+            repository=repo,
+            pacer=pacer,
+            destination_dir=tmp_path / "downloads",
+            mode="search",
+            downloader=fake_download,
+            metadata_reader=interrupted_metadata,
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    assert created and not created[0].exists()
+
+
+def test_download_candidate_accepts_case_variant_bot_sender(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "Bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    result = download_candidate(
+        candidate(bot="bot1"),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+
+
+def test_resolve_destination_limits_filename_bytes():
+    out = Path("/out")
+    title = "é" * 200
+    dest = resolve_destination(mode="search", author="Author", title=title, extension=".epub", output_dir=out)
+    assert len(dest.name.encode("utf-8")) <= 255 and dest.name.endswith(".epub")
+    backlog = resolve_destination(
+        mode="backlog", author=None, title=title, extension=".epub", output_dir=out, author_dir=Path("/lib")
+    )
+    assert len(backlog.name.encode("utf-8")) <= 255 and backlog.name.endswith(".epub")
+
+
+def test_download_candidate_logs_pack_failure_after_retries(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: None
+    logged: list[str] = []
+    from loguru import logger
+
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
+    try:
+        result = download_candidate(
+            candidate(),
+            config=cfg,
+            irc=irc,
+            repository=repo,
+            pacer=pacer,
+            destination_dir=tmp_path / "downloads",
+            mode="search",
+            downloader=lambda o, d, i: Path("unused"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert not result.success
+    assert any("pack" in line.lower() and "failed" in line.lower() for line in logged)
+
+
+def test_resolve_destination_replaces_slashes_in_display_names():
+    out = Path("/out")
+    assert (
+        resolve_destination(mode="search", author="AC/DC", title="Frost/Nixon", extension=".epub", output_dir=out)
+        == out / "AC_DC - Frost_Nixon.epub"
+    )
+    assert resolve_destination(
+        mode="backlog", author=None, title="Frost/Nixon", extension=".epub", output_dir=out, author_dir=Path("/lib")
+    ) == Path("/lib/Frost_Nixon.epub")
+
+
+def test_download_candidate_respects_dcc_offer_deadline(tmp_path):
+    cfg, _irc, repo, _pacer, ft = make_env(tmp_path)
+    cfg = replace(
+        cfg,
+        wait=replace(cfg.wait, download_seconds=0.1, dcc_offer_seconds=1.0),
+        retry=replace(cfg.retry, pack_retries=0),
+    )
+
+    class NoiseIrc(FakeIrcGateway):
+        def __init__(self):
+            super().__init__([("undernet", "#Bookz")])
+            self.timeouts: list[float] = []
+
+        def get_event(self, timeout=None):
+            if timeout == 0:
+                return None
+            self.timeouts.append(timeout)
+            ft.now += 0.4
+            return IrcMessage("undernet", "otherbot", "bookarr", "irrelevant chatter")
+
+    irc = NoiseIrc()
+    pacer = RequestPacer(cfg.wait, clock=ft.clock, sleeper=ft.sleeper)
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=lambda o, d, i: Path("unused"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success and result.error == "no DCC offer received"
+    assert irc.timeouts[0] == pytest.approx(1.0)
+    assert len(irc.timeouts) == 3
+    assert ft.now >= 1.0
