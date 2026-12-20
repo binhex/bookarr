@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from bookarr.config import ChannelConfig
     from bookarr.events import IrcMessage
     from bookarr.library import OwnedBook
+    from bookarr.xdcc import DccOffer
 
 DEFAULT_SEARCH_COMMAND = "@search {query}"
 
@@ -38,6 +40,26 @@ _FILENAME = re.compile(
 _LEADING_SEPARATORS = re.compile(r"""^[\s:'"|\-–—]+""")
 _SIZE_ANNOTATION = re.compile(r"\d+(?:\.\d+)?\s*(?:b|kb|mb|gb|kib|mib|gib|bytes?)\b", re.IGNORECASE)
 _ANNOTATION = re.compile(r"^(?:\(([^()]*)\)|\[([^\[\]]*)\])\s*")
+_TRAILING_ANNOTATION = re.compile(
+    r"\s*(?:\((?:epub|mobi|azw3?|pdf|retail|uk|us|v\d+)\)|\[(?:epub|mobi|azw3?|pdf|retail|uk|us|v\d+)\])\s*$",
+    re.IGNORECASE,
+)
+_IRC_FORMATTING = re.compile(r"[\x02\x0f\x11\x16\x1d\x1e\x1f]")
+_COLOR_CODE = re.compile(r"\x03(?:\d{1,2}(?:,\d{1,2})?)?")
+_IRC_MAX_MESSAGE_BYTES = 512
+# Worst-case server prefix ":<30-byte nick>!<30-byte user>@<255-byte host> "
+_IRC_MAX_NICK_BYTES = 30
+_IRC_MAX_USER_BYTES = 30
+_IRC_MAX_HOST_BYTES = 255
+_IRC_SENDER_PREFIX_MARGIN = 1 + _IRC_MAX_NICK_BYTES + 1 + _IRC_MAX_USER_BYTES + 1 + _IRC_MAX_HOST_BYTES + 1
+_DEFAULT_SEARCH_BOTS = {
+    ("undernet", "#bookz"): "SearchOok",
+    ("irchighway", "#ebooks"): "Search",
+}
+_LIVE_RESULT_LINE = re.compile(
+    r"^!(?P<bot>[^\s!]+)\s+(?P<filename>.+?\.(?:epub|mobi|azw|azw3|pdf))(?:\s+|$)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -59,6 +81,8 @@ class Candidate:
     filename: str
     title: str
     author: str | None
+    request: str | None = None
+    request_target: str | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +161,59 @@ def build_candidate(
     )
 
 
+def _trigger_pack_number(bot: str, filename: str) -> int:
+    digest = hashlib.sha256(f"{bot.casefold()}\0{filename.casefold()}".encode()).digest()
+    return int.from_bytes(digest[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF or 1
+
+
+def _strip_trailing_title_annotations(title: str) -> str:
+    original = title
+    while True:
+        match = _TRAILING_ANNOTATION.search(title)
+        if match is None:
+            return title
+        if match.start() == 0:
+            return original
+        title = title[: match.start()].rstrip()
+
+
+def parse_search_results_text(text: str, *, network: str, channel: str) -> list[Candidate]:
+    """Parse live SearchBot result lines such as '!Bsk Author - Title.epub'."""
+    candidates: list[Candidate] = []
+    for raw_line in text.splitlines():
+        match = _LIVE_RESULT_LINE.match(raw_line.strip())
+        if match is None:
+            continue
+        bot = match.group("bot")
+        filename = match.group("filename").strip()
+        if not _is_valid_bot(bot):
+            logger.debug("ignoring search result with invalid bot: {!r}", raw_line)
+            continue
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in filename):
+            logger.debug("ignoring search result with control characters: {!r}", raw_line)
+            continue
+        request = f"!{bot} {filename}"
+        if len(f"PRIVMSG {channel} :{request}\r\n".encode()) > _IRC_MAX_MESSAGE_BYTES - _IRC_SENDER_PREFIX_MARGIN:
+            logger.debug("ignoring search result that exceeds IRC message limit: {!r}", raw_line)
+            continue
+        author, title = split_filename_stem(strip_supported_extension(filename))
+        title = _strip_trailing_title_annotations(title)
+        candidates.append(
+            Candidate(
+                network=network,
+                channel=channel,
+                bot=bot,
+                pack_number=_trigger_pack_number(bot, filename),
+                filename=filename,
+                title=title,
+                author=author,
+                request=request,
+                request_target=channel,
+            )
+        )
+    return candidates
+
+
 def candidate_matches_query(candidate: Candidate, query: Query) -> bool:
     """Return whether a candidate matches an author or title query."""
     if query.kind == "author":
@@ -192,6 +269,9 @@ class ChannelSearchState:
         self._channel = channel
         self._pattern = re.compile(channel.result_pattern) if channel.result_pattern else None
         self._detected_bot: str | None = None
+        self._private_search_bots: set[str] = set()
+        self._seen_archive_offers: set[tuple[str, str]] = set()
+        self._warned_archive_offers: set[tuple[str, str]] = set()
 
     @property
     def detected_bot(self) -> str | None:
@@ -207,6 +287,67 @@ class ChannelSearchState:
         """Build the channel search command for a query string."""
         template = self._channel.search_command or DEFAULT_SEARCH_COMMAND
         return template.replace("{query}", query)
+
+    def begin_query(self) -> None:
+        """Reset per-query private sender and archive observations before a new search."""
+        self._private_search_bots.clear()
+        self._seen_archive_offers.clear()
+        self._warned_archive_offers.clear()
+
+    def claim_archive_offer(self, sender: str, offer: DccOffer) -> bool:
+        """Record an archive offer and return False when it repeats this query."""
+        key = (sender.casefold(), offer.filename.casefold())
+        if key in self._seen_archive_offers:
+            return False
+        self._seen_archive_offers.add(key)
+        return True
+
+    def release_archive_offer(self, sender: str, offer: DccOffer) -> None:
+        """Release an archive offer claim after a failed download attempt."""
+        self._seen_archive_offers.discard((sender.casefold(), offer.filename.casefold()))
+
+    def claim_archive_warning(self, sender: str, offer: DccOffer) -> bool:
+        """Return True only for the first rejection warning of this offer this query."""
+        key = (sender.casefold(), offer.filename.casefold())
+        if key in self._warned_archive_offers:
+            return False
+        self._warned_archive_offers.add(key)
+        return True
+
+    def _pinned_search_bot(self) -> str | None:
+        if self._channel.search_bot:
+            return self._channel.search_bot
+        return _DEFAULT_SEARCH_BOTS.get((self._channel.network.casefold(), self._channel.name.casefold()))
+
+    def observe_private_sender(self, sender: str, text: str, query: str) -> None:
+        """Record the pinned default channel bot after its current-query private notice."""
+        if self._channel.search_bot or not _is_valid_bot(sender):
+            return
+        pinned = self._pinned_search_bot()
+        if pinned is None or sender.casefold() != pinned.casefold():
+            return
+        normalized = _IRC_FORMATTING.sub("", _COLOR_CODE.sub("", text)).casefold()
+        query_folded = query.casefold()
+        if query_folded not in normalized:
+            return
+        if f'"{query_folded}"' not in normalized and f"'{query_folded}'" not in normalized:
+            return
+        if "your search for" not in normalized and "searching for" not in normalized:
+            return
+        has_bot_prefix = "<<searchbot>>" in normalized
+        has_searching_arrow = ">>" in normalized and "searching for" in normalized
+        if not (has_bot_prefix or has_searching_arrow):
+            return
+        self._private_search_bots.add(sender.casefold())
+
+    def trusts_private_sender(self, sender: str) -> bool:
+        """Return whether sender is the configured or pinned default search bot."""
+        pinned = self._pinned_search_bot()
+        if pinned is None or sender.casefold() != pinned.casefold():
+            return False
+        if self._channel.search_bot:
+            return True
+        return sender.casefold() in self._private_search_bots
 
     def parse(self, message: IrcMessage) -> Candidate | None:
         """Parse an IRC message into a candidate, applying configured bot restrictions."""

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import io
+import lzma
+import tempfile
 import time
+import zipfile
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,7 +20,7 @@ from bookarr.events import IrcMessage
 from bookarr.library import OwnedBook, is_owned, read_metadata, read_metadata_creators, scan_library
 from bookarr.normalize import SUPPORTED_EXTENSIONS, normalize_text, sanitize_filename
 from bookarr.queue import RequestClass, RequestPacer
-from bookarr.search import ChannelSearchState, Query, build_candidate_groups
+from bookarr.search import ChannelSearchState, Query, build_candidate_groups, parse_search_results_text
 from bookarr.xdcc import DccOffer, XdccError, download_offer, format_pack_request, parse_dcc_send
 
 if TYPE_CHECKING:
@@ -64,6 +69,9 @@ class PackResult:
 
 Downloader = Callable[[DccOffer, Path, float], Path]
 MetadataReader = Callable[[Path], tuple[str | None, str | None]]
+_MAX_SEARCH_ARCHIVE_BYTES = 5 * 1024 * 1024
+_MAX_SEARCH_RESULTS_BYTES = 1 * 1024 * 1024
+_MAX_SEARCH_ARCHIVE_MEMBERS = 20
 
 
 def _safe_extension(*filenames: str) -> str:
@@ -223,7 +231,10 @@ def _completed_pack_result(
     metadata_reader: MetadataReader,
     destination_dir: Path,
     author_dir: Path | None,
+    filename: str,
 ) -> PackResult | None:
+    if record.filename.casefold() != filename.casefold():
+        return None
     completed_path = _completed_path(record)
     if completed_path is None:
         return None
@@ -279,11 +290,20 @@ def _attempt_pack(
     downloader: Downloader | None,
     metadata_reader: MetadataReader,
     clock: Callable[[], float],
+    preserve_completed: bool = False,
 ) -> PackResult:
     pacer.acquire(RequestClass.DOWNLOAD)
-    repository.mark_downloading(record.id)
+    repository.mark_downloading(record.id, preserve_completed=preserve_completed)
     _drain_pending_events(irc)
-    irc.send_message(candidate.network, candidate.bot, format_pack_request(candidate.pack_number))
+    request = candidate.request or format_pack_request(candidate.pack_number)
+    request_target = candidate.request_target or candidate.bot
+    irc.send_message(candidate.network, request_target, request)
+    logger.info(
+        "download request sent: network={} target={} command={!r}",
+        candidate.network,
+        request_target,
+        request,
+    )
     offer = _wait_for_offer(irc, candidate, config.wait.dcc_offer_seconds, clock)
     if offer is None:
         raise XdccError("no DCC offer received")
@@ -292,7 +312,13 @@ def _attempt_pack(
         destination, kept_existing, resolved_author, resolved_title, resolved_authors = _place_download(
             candidate, offer, temp, metadata_reader, destination_dir, mode, author_dir
         )
-        repository.mark_completed(record.id, destination)
+        repository.mark_completed(
+            record.id,
+            destination,
+            filename=candidate.filename,
+            author=candidate.author,
+            title=candidate.title,
+        )
         return PackResult(
             True,
             destination,
@@ -312,9 +338,10 @@ def _record_attempt_failure(
     config: AppConfig,
     attempt: int,
     sleeper: Callable[[float], None],
+    preserve_completed: bool = False,
 ) -> str:
     last_error = str(exc)
-    repository.mark_failed(record_id, last_error)
+    repository.mark_failed(record_id, last_error, preserve_completed=preserve_completed)
     if attempt < config.retry.pack_retries:
         sleeper(config.retry.pack_backoff_seconds * 2**attempt)
     return last_error
@@ -338,7 +365,9 @@ def download_candidate(
     """Request, download and place one candidate pack, retrying failures with backoff.
 
     Completed records are skipped only when their recorded destination exists under the current
-    target root so each library path keeps independent owned books.
+    target root and their recorded filename matches the candidate, so each library path keeps
+    independent owned books. A failed filename-changed replacement preserves the previous
+    completed row.
     """
     record = repository.get_or_create(
         PackSpec(
@@ -351,9 +380,10 @@ def download_candidate(
             candidate.title,
         )
     )
-    completed = _completed_pack_result(record, metadata_reader, destination_dir, author_dir)
+    completed = _completed_pack_result(record, metadata_reader, destination_dir, author_dir, candidate.filename)
     if completed is not None:
         return completed
+    preserve_completed = record.status == "completed"
     last_error = "download failed"
     for attempt in range(config.retry.pack_retries + 1):
         try:
@@ -370,15 +400,27 @@ def download_candidate(
                 downloader=downloader,
                 metadata_reader=metadata_reader,
                 clock=clock,
+                preserve_completed=preserve_completed,
             )
         except Exception as exc:
-            last_error = _record_attempt_failure(record.id, exc, repository, config, attempt, sleeper)
+            last_error = _record_attempt_failure(
+                record.id,
+                exc,
+                repository,
+                config,
+                attempt,
+                sleeper,
+                preserve_completed=preserve_completed,
+            )
     logger.warning(
-        "pack #{} from {} on {} failed after {} attempt(s): {}",
-        candidate.pack_number,
-        candidate.bot,
-        candidate.network,
+        "pack failed after {} attempt(s): network={} channel={} bot={} pack_number={} filename={!r} request={!r}: {}",
         config.retry.pack_retries + 1,
+        candidate.network,
+        candidate.channel,
+        candidate.bot,
+        candidate.pack_number,
+        candidate.filename,
+        candidate.request or format_pack_request(candidate.pack_number),
         last_error,
     )
     return PackResult(False, None, last_error)
@@ -397,7 +439,7 @@ def _channel_config(config: AppConfig, network: str, channel_name: str) -> Chann
 
 
 def _drain_pending_events(irc: IrcGateway) -> None:
-    """Discard messages queued before a search request so stale replies are not parsed."""
+    """Discard queued messages before sending a search or download request."""
     while irc.get_event(timeout=0) is not None:
         pass
 
@@ -412,17 +454,136 @@ def _send_search_request(
 ) -> bool:
     pacer.acquire(RequestClass.SEARCH)
     _drain_pending_events(irc)
+    target = channel_cfg.search_bot or channel_cfg.name
+    command = state.command_for(query.value)
     try:
-        irc.send_message(
-            channel_cfg.network,
-            channel_cfg.search_bot or channel_cfg.name,
-            state.command_for(query.value),
-        )
+        irc.send_message(channel_cfg.network, target, command)
     except Exception as exc:
         summary.failed_searches += 1
         logger.warning("IRC search send failed for {} {}: {}", channel_cfg.network, channel_cfg.name, exc)
         return False
+    logger.info(
+        "search command sent: network={} channel={} target={} command={!r}",
+        channel_cfg.network,
+        channel_cfg.name,
+        target,
+        command,
+    )
     return True
+
+
+def _private_archive_decision(
+    event: IrcMessage,
+    channel_cfg: ChannelConfig,
+    state: ChannelSearchState,
+) -> tuple[DccOffer | None, str | None]:
+    offer = parse_dcc_send(event.text)
+    if offer is None or not offer.filename.casefold().endswith((".zip", ".txt")):
+        return None, None
+    if channel_cfg.result_pattern:
+        return offer, "result_pattern configured"
+    if not state.trusts_private_sender(event.sender):
+        return offer, "untrusted sender"
+    if not channel_cfg.search_bot and not offer.filename.casefold().startswith("searchbot_results_for_"):
+        return offer, "unexpected archive filename"
+    return offer, None
+
+
+def _decode_archive_text(data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
+def _extract_search_results_text(path: Path, *, offer_was_zip: bool) -> str:
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise XdccError(f"cannot read search results file {path.name}: {exc}") from exc
+    is_zip = data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+    if is_zip:
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                names = sorted(name for name in archive.namelist() if name.lower().endswith(".txt"))
+                if not names:
+                    raise XdccError("search results archive contains no .txt file")
+                if len(names) > _MAX_SEARCH_ARCHIVE_MEMBERS:
+                    raise XdccError("search results archive has too many entries")
+                chunks: list[str] = []
+                total = 0
+                for name in names:
+                    remaining = _MAX_SEARCH_RESULTS_BYTES - total
+                    with archive.open(name) as member:
+                        chunk = member.read(remaining + 1)
+                    if len(chunk) > remaining:
+                        raise XdccError("search results archive text is too large")
+                    total += len(chunk)
+                    chunks.append(_decode_archive_text(chunk))
+                return "\n".join(chunks)
+        except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, zlib.error, lzma.LZMAError) as exc:
+            raise XdccError(f"invalid search results zip archive {path.name}") from exc
+    if len(data) > _MAX_SEARCH_RESULTS_BYTES:
+        raise XdccError("search results text is too large")
+    text = _decode_archive_text(data)
+    if offer_was_zip and not any(line.strip().startswith("!") for line in text.splitlines()):
+        raise XdccError(f"invalid search results zip archive {path.name}")
+    return text
+
+
+def _load_search_results_archive(
+    offer: DccOffer,
+    config: AppConfig,
+    channel_cfg: ChannelConfig,
+    timeout_seconds: float,
+) -> list[Candidate]:
+    if offer.size > _MAX_SEARCH_ARCHIVE_BYTES:
+        raise XdccError(f"search results archive too large: {offer.size} bytes")
+    with tempfile.TemporaryDirectory(prefix="bookarr-search-") as temp_dir:
+        archive_path = download_offer(
+            offer,
+            Path(temp_dir),
+            idle_timeout=min(config.wait.search_reply_seconds, timeout_seconds),
+            allow_private_hosts=config.irc.allow_private_dcc,
+            max_seconds=timeout_seconds,
+        )
+        text = _extract_search_results_text(archive_path, offer_was_zip=offer.filename.casefold().endswith(".zip"))
+    return parse_search_results_text(text, network=channel_cfg.network, channel=channel_cfg.name)
+
+
+def _collect_search_archive(
+    channel_cfg: ChannelConfig,
+    event: IrcMessage,
+    offer: DccOffer,
+    config: AppConfig,
+    summary: RunSummary,
+    timeout_seconds: float,
+) -> list[Candidate] | None:
+    logger.info(
+        "search results archive offer: network={} channel={} sender={!r} filename={!r}",
+        channel_cfg.network,
+        channel_cfg.name,
+        event.sender,
+        offer.filename,
+    )
+    try:
+        candidates = _load_search_results_archive(offer, config, channel_cfg, timeout_seconds)
+    except Exception as exc:
+        summary.failed_searches += 1
+        logger.warning(
+            "failed to read search results archive from {!r} on {}: {}",
+            event.sender,
+            channel_cfg.name,
+            exc,
+        )
+        return None
+    logger.info(
+        "search results archive from {!r} on {} parsed {} candidate(s)",
+        event.sender,
+        channel_cfg.name,
+        len(candidates),
+    )
+    return candidates
 
 
 def _search_bot_event_matches(channel_cfg: ChannelConfig, event: IrcMessage) -> bool:
@@ -440,9 +601,116 @@ def _event_matches_channel(channel_cfg: ChannelConfig, event: IrcMessage) -> boo
     return event.target.casefold() == channel_cfg.name.casefold()
 
 
+def _collect_event_candidates(
+    channel_cfg: ChannelConfig,
+    query: Query,
+    config: AppConfig,
+    event: IrcMessage,
+    state: ChannelSearchState,
+    summary: RunSummary,
+    timeout_seconds: float,
+) -> list[Candidate]:
+    own_nick = config.irc.nick
+    is_private = event.target.casefold() == own_nick.casefold()
+    ambiguous_auto_network = (
+        is_private
+        and not channel_cfg.search_bot
+        and sum(1 for channel in config.irc.channels if channel.network == channel_cfg.network) > 1
+    )
+    if ambiguous_auto_network:
+        ambiguous_offer = parse_dcc_send(event.text)
+        if ambiguous_offer is not None and ambiguous_offer.filename.casefold().endswith((".zip", ".txt")):
+            network_has_search_bot = any(
+                channel.network == channel_cfg.network and channel.search_bot for channel in config.irc.channels
+            )
+            if not state.claim_archive_warning(event.sender, ambiguous_offer):
+                logger.debug(
+                    "ignoring repeated search results archive from {!r} on {}: multiple configured channels on network",
+                    event.sender,
+                    channel_cfg.name,
+                )
+            elif network_has_search_bot:
+                logger.debug(
+                    "ignoring search results archive from {!r} on {}: multiple configured channels on network",
+                    event.sender,
+                    channel_cfg.name,
+                )
+            else:
+                logger.warning(
+                    "ignoring search results archive from {!r} on {}: multiple configured channels on network; set search_bot",
+                    event.sender,
+                    channel_cfg.name,
+                )
+        else:
+            logger.debug(
+                "ignoring private message from {!r} on {}: multiple configured channels on network",
+                event.sender,
+                channel_cfg.name,
+            )
+        return []
+    if is_private:
+        if parse_dcc_send(event.text) is None:
+            state.observe_private_sender(event.sender, event.text, query.value)
+        archive_offer, archive_reason = _private_archive_decision(event, channel_cfg, state)
+        if archive_offer is not None:
+            if archive_reason is not None:
+                if state.claim_archive_warning(event.sender, archive_offer):
+                    logger.warning(
+                        "ignoring search results archive from {!r} on {}: {}",
+                        event.sender,
+                        channel_cfg.name,
+                        archive_reason,
+                    )
+                else:
+                    logger.debug(
+                        "ignoring repeated search results archive from {!r} on {}: {}",
+                        event.sender,
+                        channel_cfg.name,
+                        archive_reason,
+                    )
+                return []
+            if not state.claim_archive_offer(event.sender, archive_offer):
+                logger.debug(
+                    "ignoring duplicate search results archive offer from {!r} on {}",
+                    event.sender,
+                    channel_cfg.name,
+                )
+                return []
+            archive_candidates = _collect_search_archive(
+                channel_cfg, event, archive_offer, config, summary, timeout_seconds
+            )
+            if archive_candidates is None:
+                state.release_archive_offer(event.sender, archive_offer)
+                return []
+            return archive_candidates
+    matches_channel = _event_matches_channel(channel_cfg, event)
+    if matches_channel:
+        candidate = state.parse(event)
+        if candidate is not None:
+            return [candidate]
+    if is_private:
+        if state.trusts_private_sender(event.sender):
+            logger.info(
+                "search bot private message: network={} channel={} sender={!r} text={!r}",
+                event.network,
+                channel_cfg.name,
+                event.sender,
+                event.text,
+            )
+        elif not matches_channel:
+            logger.debug(
+                "ignoring private message from untrusted sender: network={} channel={} sender={!r}",
+                event.network,
+                channel_cfg.name,
+                event.sender,
+            )
+    return []
+
+
 def _collect_channel_candidates(
     channel_cfg: ChannelConfig,
     query: Query,
+    config: AppConfig,
     irc: IrcGateway,
     pacer: RequestPacer,
     state: ChannelSearchState,
@@ -450,6 +718,7 @@ def _collect_channel_candidates(
     clock: Callable[[], float],
     summary: RunSummary,
 ) -> list[Candidate]:
+    state.begin_query()
     if not _send_search_request(channel_cfg, query, irc, pacer, state, summary):
         return []
     deadline = clock() + reply_seconds
@@ -460,11 +729,19 @@ def _collect_channel_candidates(
             break
         if not isinstance(event, IrcMessage):
             continue
-        if not _event_matches_channel(channel_cfg, event):
+        if event.network != channel_cfg.network:
             continue
-        candidate = state.parse(event)
-        if candidate is not None:
-            candidates.append(candidate)
+        remaining = max(0.0, deadline - clock())
+        if remaining <= 0:
+            break
+        candidates.extend(_collect_event_candidates(channel_cfg, query, config, event, state, summary, remaining))
+    logger.info(
+        "search collection complete: network={} channel={} query={!r} candidates={}",
+        channel_cfg.network,
+        channel_cfg.name,
+        query.value,
+        len(candidates),
+    )
     return candidates
 
 
@@ -486,7 +763,7 @@ def _collect_candidates(
         state = states.setdefault((network, channel_name), ChannelSearchState(channel_cfg))
         candidates.extend(
             _collect_channel_candidates(
-                channel_cfg, query, irc, pacer, state, config.wait.search_reply_seconds, clock, summary
+                channel_cfg, query, config, irc, pacer, state, config.wait.search_reply_seconds, clock, summary
             )
         )
     return candidates

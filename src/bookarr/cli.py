@@ -220,9 +220,7 @@ def _parse_queries(author: str, title: str) -> list[Query]:
     return [Query("author", value) for value in authors] + [Query("title", value) for value in titles]
 
 
-def _search_config(ctx: CliContext, output_dir: str | None) -> AppConfig:
-    if output_dir is None:
-        return ctx.config
+def _resolve_output_dir(ctx: CliContext, output_dir: str) -> Path:
     if not output_dir.strip():
         _fail("output directory must not be empty")
     try:
@@ -233,11 +231,22 @@ def _search_config(ctx: CliContext, output_dir: str | None) -> AppConfig:
         _fail(str(exc))
     except (OSError, RuntimeError, ValueError) as exc:
         _fail(f"invalid output directory: {exc}")
+    _validate_output_directory(resolved)
+    return resolved
+
+
+def _validate_output_directory(resolved: Path) -> None:
     try:
         if resolved.exists() and not resolved.is_dir():
             _fail(f"output directory is not a directory: {resolved}")
     except OSError as exc:
         _fail(f"invalid output directory: {exc}")
+
+
+def _search_config(ctx: CliContext, output_dir: str | None) -> AppConfig:
+    if output_dir is None:
+        return ctx.config
+    resolved = _resolve_output_dir(ctx, output_dir)
     return replace(ctx.config, search=replace(ctx.config.search, output_dir=resolved))
 
 

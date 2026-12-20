@@ -1,5 +1,8 @@
 """Unit tests for Bookarr runner destination naming and single-candidate downloads."""
 
+import socket
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -9,10 +12,11 @@ import pytest
 from bookarr.config import load_config
 from bookarr.db import PackRepository, PackSpec
 from bookarr.events import ChannelKick, IrcMessage
+from bookarr.irc_client import IrcError
 from bookarr.queue import RequestPacer
 from bookarr.runner import PackResult, download_candidate, resolve_destination
 from bookarr.search import Candidate
-from bookarr.xdcc import DccOffer
+from bookarr.xdcc import DccOffer, XdccError, download_offer
 from tests.fakes import FakeIrcGateway
 
 pytestmark = pytest.mark.unit
@@ -184,6 +188,240 @@ def test_download_candidate_skips_completed_pack(tmp_path):
         sleeper=ft.sleeper,
     )
     assert result.success and result.destination_path == tmp_path / "done.epub" and irc.sent == []
+
+
+def test_download_candidate_does_not_skip_completed_record_with_different_filename(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    rec = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Other.epub", "Author", "Title"))
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    done = downloads / "done.epub"
+    done.write_bytes(b"old")
+    repo.mark_completed(rec.id, done)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and not result.skipped
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+    stored = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Author - Title.epub", "Author", "Title"))
+    assert stored.filename == "Author - Title.epub"
+    second = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert second.success and second.skipped
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+
+
+def test_download_candidate_failed_filename_mismatch_preserves_completed_record(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(
+        cfg,
+        wait=replace(cfg.wait, dcc_offer_seconds=0.1),
+        retry=replace(cfg.retry, pack_retries=0),
+    )
+    rec = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Other.epub", "Author", "Title"))
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    done = downloads / "done.epub"
+    done.write_bytes(b"old")
+    repo.mark_completed(rec.id, done)
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=lambda o, d, i: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    stored = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Other.epub", "Author", "Title"))
+    assert stored.status == "completed"
+    assert stored.filename == "Other.epub"
+    assert stored.destination_path == str(done)
+    assert stored.last_error is not None
+
+
+def test_download_candidate_failed_cross_library_replacement_preserves_completed_record(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(
+        cfg,
+        wait=replace(cfg.wait, dcc_offer_seconds=0.1),
+        retry=replace(cfg.retry, pack_retries=0),
+    )
+    rec = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Author - Title.epub", "Author", "Title"))
+    library_a = tmp_path / "lib_a"
+    library_a.mkdir()
+    done = library_a / "done.epub"
+    done.write_bytes(b"old")
+    repo.mark_completed(rec.id, done)
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "lib_b",
+        mode="search",
+        downloader=lambda o, d, i: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    stored = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Author - Title.epub", "Author", "Title"))
+    assert stored.status == "completed"
+    assert stored.filename == "Author - Title.epub"
+    assert stored.destination_path == str(done)
+    assert stored.last_error is not None
+
+
+def test_download_candidate_replacement_updates_author_title(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    rec = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Old.epub", "Old Author", "Old Title"))
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    done = downloads / "old.epub"
+    done.write_bytes(b"old")
+    repo.mark_completed(rec.id, done)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    replacement = candidate(filename="New.epub", author="New Author", title="New Title")
+    result = download_candidate(
+        replacement,
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: (None, None),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and not result.skipped
+    stored = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "New.epub", "New Author", "New Title"))
+    assert stored.filename == "New.epub"
+    assert stored.author == "New Author" and stored.title == "New Title"
+
+
+def test_download_candidate_replacement_clears_author_when_none(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    rec = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Old.epub", "Old Author", "Old Title"))
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    done = downloads / "old.epub"
+    done.write_bytes(b"old")
+    repo.mark_completed(rec.id, done)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    replacement = candidate(filename="New Title.epub", author=None, title="New Title")
+    result = download_candidate(
+        replacement,
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: (None, None),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and not result.skipped
+    stored = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "New Title.epub", None, "New Title"))
+    assert stored.filename == "New Title.epub"
+    assert stored.author is None and stored.title == "New Title"
+
+
+def test_download_candidate_logs_successful_request_after_send(tmp_path):
+    from loguru import logger
+
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: (
+        irc.events.append(IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4"))
+        if text == "xdcc send #101"
+        else None
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"data")
+        return path
+
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="INFO")
+    try:
+        result = download_candidate(
+            candidate(),
+            config=cfg,
+            irc=irc,
+            repository=repo,
+            pacer=pacer,
+            destination_dir=tmp_path / "downloads",
+            mode="search",
+            downloader=fake_download,
+            metadata_reader=lambda p: ("Author", "Title"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert result.success
+    assert any("download request sent" in line and "xdcc send #101" in line for line in logged)
 
 
 def test_download_candidate_metadata_failure_and_extension_fallback(tmp_path):
@@ -454,6 +692,7 @@ def test_download_candidate_logs_pack_failure_after_retries(tmp_path):
         logger.remove(handler_id)
     assert not result.success
     assert any("pack" in line.lower() and "failed" in line.lower() for line in logged)
+    assert any("Author - Title.epub" in line for line in logged)
 
 
 def test_resolve_destination_replaces_slashes_in_display_names():
@@ -465,6 +704,158 @@ def test_resolve_destination_replaces_slashes_in_display_names():
     assert resolve_destination(
         mode="backlog", author=None, title="Frost/Nixon", extension=".epub", output_dir=out, author_dir=Path("/lib")
     ) == Path("/lib/Frost_Nixon.epub")
+
+
+def test_download_candidate_uses_trigger_request_and_channel_target(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: (
+        irc.events.append(IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4"))
+        if text == "!bot1 Author - Title.epub"
+        else None
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    trigger_candidate = candidate(request="!bot1 Author - Title.epub", request_target="#Bookz", pack_number=555)
+    result = download_candidate(
+        trigger_candidate,
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+    assert irc.sent == [("undernet", "#Bookz", "!bot1 Author - Title.epub")]
+
+
+def test_download_candidate_does_not_log_request_before_send(tmp_path):
+    from loguru import logger
+
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+
+    def fail_send(network, target, text):
+        raise IrcError("network unavailable")
+
+    irc.send_message = fail_send
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="INFO")
+    try:
+        result = download_candidate(
+            candidate(),
+            config=cfg,
+            irc=irc,
+            repository=repo,
+            pacer=pacer,
+            destination_dir=tmp_path / "downloads",
+            mode="search",
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert not result.success
+    assert not any("download request sent" in line.lower() for line in logged)
+
+
+def test_download_offer_success_with_max_seconds(tmp_path):
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def serve():
+        conn, _ = server.accept()
+        with conn:
+            conn.sendall(b"ok")
+            try:
+                while conn.recv(4):
+                    pass
+            except (TimeoutError, OSError):
+                pass
+        server.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    path = download_offer(
+        DccOffer("Book.epub", "127.0.0.1", port, 2),
+        tmp_path,
+        idle_timeout=1.0,
+        allow_private_hosts=True,
+        max_seconds=5.0,
+    )
+    thread.join(2.0)
+    assert path.read_bytes() == b"ok"
+
+
+def test_download_offer_max_seconds_bounds_slow_drip(tmp_path):
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+
+    def run():
+        conn, _ = server.accept()
+        with conn:
+            conn.sendall(b"x")
+            time.sleep(1.5)
+        server.close()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    with pytest.raises(XdccError):
+        download_offer(
+            DccOffer("Book.epub", "127.0.0.1", port, 10),
+            tmp_path,
+            idle_timeout=5.0,
+            allow_private_hosts=True,
+            max_seconds=0.2,
+        )
+    assert time.monotonic() - started < 1.0
+    assert list(tmp_path.iterdir()) == []
+    thread.join(2.0)
+
+
+def test_download_offer_enforces_absolute_deadline_before_recv(tmp_path, monkeypatch):
+    class FakeConnection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def settimeout(self, timeout):
+            pass
+
+    ticks = iter([0.0, 0.0, 2.0])
+    seen: dict[str, float] = {}
+
+    def fake_connect(address, timeout=None, **kwargs):
+        seen["timeout"] = timeout
+        return FakeConnection()
+
+    monkeypatch.setattr("bookarr.xdcc.time.monotonic", lambda: next(ticks))
+    monkeypatch.setattr("bookarr.xdcc.socket.create_connection", fake_connect)
+    with pytest.raises(XdccError, match="timed out"):
+        download_offer(
+            DccOffer("Book.epub", "127.0.0.1", 5000, 4),
+            tmp_path,
+            idle_timeout=5.0,
+            allow_private_hosts=True,
+            max_seconds=1.0,
+        )
+    assert seen["timeout"] == pytest.approx(1.0)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_download_candidate_respects_dcc_offer_deadline(tmp_path):

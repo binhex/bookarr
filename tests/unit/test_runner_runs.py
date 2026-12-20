@@ -726,6 +726,446 @@ def test_run_search_respects_search_reply_deadline(tmp_path):
     assert ft.now >= 1.0
 
 
+def test_run_search_reads_live_search_bot_results_archive(tmp_path, monkeypatch):
+    from loguru import logger
+
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    seen = {}
+
+    def fake_download_offer(offer, dest, **kwargs):
+        seen["filename"] = offer.filename
+        seen["max_seconds"] = kwargs.get("max_seconds")
+        seen["idle_timeout"] = kwargs.get("idle_timeout")
+        seen["allow_private_hosts"] = kwargs.get("allow_private_hosts")
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "results.txt",
+                "Search results from SearchBot\n!Bsk J K Rowling - The Ickabog.epub  ::INFO:: 6.7MB\n",
+            )
+        path.write_bytes(buf.getvalue())
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search the ickabog":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "the ickabog" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    "DCC SEND SearchBot_results_for_ the ickabog.txt.zip 2130706433 5000 4",
+                )
+            )
+        elif text == "!Bsk J K Rowling - The Ickabog.epub":
+            irc.events.append(IrcMessage(network, "Bsk", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="INFO")
+    try:
+        summary = run_search(
+            cfg,
+            [Query("title", "the ickabog")],
+            irc=irc,
+            repository=repo,
+            downloader=fake_download,
+            metadata_reader=lambda p: ("J K Rowling", "The Ickabog"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert seen["filename"] == "SearchBot_results_for_ the ickabog.txt.zip"
+    assert seen["max_seconds"] == 1
+    assert seen["idle_timeout"] == 1.0
+    assert seen["allow_private_hosts"] is False
+    assert summary.candidates == 1 and summary.downloaded == 1
+    assert ("undernet", "#Bookz", "!Bsk J K Rowling - The Ickabog.epub") in irc.sent
+    assert (cfg.search.output_dir / "J K Rowling - The Ickabog.epub").is_file()
+    assert any("search results archive" in line.lower() for line in logged)
+    assert any("search bot private message" in line.lower() for line in logged)
+    assert any("search command sent" in line.lower() for line in logged)
+
+
+def test_run_search_logs_failed_live_results_archive(tmp_path, monkeypatch):
+    from loguru import logger
+
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def failing_download_offer(*args, **kwargs):
+        raise OSError("dcc refused")
+
+    monkeypatch.setattr("bookarr.runner.download_offer", failing_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network, "SearchOok", "bookarr", "DCC SEND SearchBot_results_for_Title.txt.zip 2130706433 5000 4"
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
+    try:
+        summary = run_search(
+            cfg,
+            [Query("title", "Title")],
+            irc=irc,
+            repository=repo,
+            metadata_reader=lambda p: ("Author", "Title"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert summary.candidates == 0 and summary.failed_searches == 1
+    assert any("failed to read search results" in line.lower() for line in logged)
+
+
+def test_run_search_ignores_untrusted_private_archive_and_chatter(tmp_path, monkeypatch):
+    from loguru import logger
+
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+
+    def fake_download_offer(*args, **kwargs):
+        called.append(True)
+        raise AssertionError("must not download untrusted archive")
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(IrcMessage(network, "attacker", "bookarr", "hello there"))
+            irc.events.append(IrcMessage(network, "attacker", "bookarr", "DCC SEND results.zip 2130706433 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="INFO")
+    try:
+        summary = run_search(
+            cfg,
+            [Query("title", "Title")],
+            irc=irc,
+            repository=repo,
+            metadata_reader=lambda p: ("Author", "Title"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert summary.candidates == 0 and called == []
+    assert not any("search bot private message" in line.lower() for line in logged)
+    assert any("untrusted" in line.lower() and "archive" in line.lower() for line in logged)
+
+
+def test_run_search_archive_requires_configured_search_bot(tmp_path, monkeypatch):
+    from loguru import logger
+
+    cfg = make_config(tmp_path, '      search_bot: "SearchOok"\n')
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    seen: list[str] = []
+
+    def fake_download_offer(offer, dest, **kwargs):
+        seen.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("results.txt", "!Bsk J K Rowling - The Ickabog.epub\n")
+        path.write_bytes(buf.getvalue())
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search the ickabog":
+            irc.events.append(IrcMessage(network, "attacker", "bookarr", "DCC SEND evil.zip 2130706433 5000 4"))
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "the ickabog" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(IrcMessage(network, "SearchOok", "bookarr", "DCC SEND results.zip 2130706433 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="INFO")
+    try:
+        summary = run_search(
+            cfg,
+            [Query("title", "the ickabog")],
+            irc=irc,
+            repository=repo,
+            metadata_reader=lambda p: ("J K Rowling", "The Ickabog"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert seen == ["results.zip"]
+    assert summary.candidates == 1
+    assert any("search bot private message" in line.lower() for line in logged)
+
+
+def test_run_search_ignores_archive_when_result_pattern_configured(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path, "      result_pattern: '(?P<pack>\\d+) (?P<filename>.+\\.epub)'\n")
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+    monkeypatch.setattr("bookarr.runner.download_offer", lambda *a, **k: called.append(True))
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(network, "SearchOok", "bookarr", '<<SearchBot>> Your search for "Title" accepted')
+            )
+            irc.events.append(IrcMessage(network, "SearchOok", "bookarr", "DCC SEND results.zip 2130706433 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 0 and summary.failed_searches == 0 and called == []
+
+
+def test_run_search_rejects_oversized_archive_offer(tmp_path, monkeypatch):
+    from loguru import logger
+
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+    monkeypatch.setattr("bookarr.runner.download_offer", lambda *a, **k: called.append(True))
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    "DCC SEND SearchBot_results_for_Title.txt.zip 2130706433 5000 6291456",
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
+    try:
+        summary = run_search(
+            cfg,
+            [Query("title", "Title")],
+            irc=irc,
+            repository=repo,
+            metadata_reader=lambda p: ("Author", "Title"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert summary.candidates == 0 and summary.failed_searches == 1 and called == []
+    assert any("too large" in line.lower() for line in logged)
+
+
+def test_run_search_rejects_oversized_extracted_results(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("results.txt", "x" * (2 * 1024 * 1024))
+        path.write_bytes(buf.getvalue())
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network, "SearchOok", "bookarr", "DCC SEND SearchBot_results_for_Title.txt.zip 2130706433 5000 4"
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 0 and summary.failed_searches == 1
+
+
+@pytest.mark.parametrize("payload", [b"not a zip", None])
+def test_run_search_rejects_corrupt_or_textless_archives(tmp_path, monkeypatch, payload):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        if payload is None:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("other.bin", "no txt here")
+            path.write_bytes(buf.getvalue())
+        else:
+            path.write_bytes(payload)
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network, "SearchOok", "bookarr", "DCC SEND SearchBot_results_for_Title.txt.zip 2130706433 5000 4"
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 0 and summary.failed_searches == 1
+
+
+def test_run_search_accepts_plain_text_results_archive(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_text("!Bsk J K Rowling - The Ickabog.epub\n", encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Different":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Different" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network, "SearchOok", "bookarr", "DCC SEND SearchBot_results_for_Different.txt 2130706433 5000 4"
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Different")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 1 and summary.failed_searches == 0
+
+
 def test_run_search_collision_does_not_claim_discarded_metadata(tmp_path):
     cfg = make_config(tmp_path)
     cfg.search.output_dir.mkdir(parents=True, exist_ok=True)
@@ -770,3 +1210,1062 @@ def test_run_search_collision_does_not_claim_discarded_metadata(tmp_path):
     requests = [t for _, _, t in irc.sent if t.startswith("xdcc send")]
     assert requests == ["xdcc send #101", "xdcc send #102"]
     assert existing.read_bytes() == b"old"
+
+
+def _run_archive_case(tmp_path, monkeypatch, fake_download_offer, offer_filename, offer_size=4):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(network, "SearchOok", "bookarr", f"DCC SEND {offer_filename} 2130706433 5000 {offer_size}")
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    return run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+
+
+def test_run_search_rejects_generic_spoofed_private_archive(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+    monkeypatch.setattr("bookarr.runner.download_offer", lambda *a, **k: called.append(True))
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(IrcMessage(network, "attacker", "bookarr", "searching for Title results"))
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "attacker",
+                    "bookarr",
+                    "DCC SEND SearchBot_results_for_Title.txt.zip 2130706433 5000 4",
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 0 and summary.failed_searches == 0 and called == []
+
+
+def test_run_search_rejects_unexpected_auto_archive_filename(tmp_path, monkeypatch):
+    from loguru import logger
+
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+    monkeypatch.setattr("bookarr.runner.download_offer", lambda *a, **k: called.append(True))
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(IrcMessage(network, "SearchOok", "bookarr", "DCC SEND evil.zip 2130706433 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
+    try:
+        summary = run_search(
+            cfg,
+            [Query("title", "Title")],
+            irc=irc,
+            repository=repo,
+            metadata_reader=lambda p: ("Author", "Title"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert summary.candidates == 0 and called == []
+    assert any("filename" in line.lower() and "archive" in line.lower() for line in logged)
+
+
+def test_run_search_private_bot_trust_does_not_carry_to_next_query(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+
+    def fake_download_offer(offer, dest, **kwargs):
+        called.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_text("!Bsk J K Rowling - Unmatched.epub\n", encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search First":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "First" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network, "SearchOok", "bookarr", "DCC SEND SearchBot_results_for_First.txt 2130706433 5000 4"
+                )
+            )
+        elif text == "@search Second":
+            irc.events.append(
+                IrcMessage(
+                    network, "SearchOok", "bookarr", "DCC SEND SearchBot_results_for_Second.txt 2130706433 5000 4"
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "First"), Query("title", "Second")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert called == ["SearchBot_results_for_First.txt"]
+    assert summary.candidates == 1
+
+
+def test_run_search_bounds_archive_download_by_remaining_reply_window(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    ft = FakeTime()
+    seen = {}
+
+    class AdvancingIrc(FakeIrcGateway):
+        def get_event(self, timeout=None):
+            if timeout == 0:
+                return None
+            ft.now = 0.9
+            return super().get_event(timeout)
+
+    irc = AdvancingIrc([("undernet", "#Bookz")])
+
+    def fake_download_offer(offer, dest, **kwargs):
+        seen["max_seconds"] = kwargs.get("max_seconds")
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_text("!Bsk J K Rowling - Unmatched.epub\n", encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network, "SearchOok", "bookarr", "DCC SEND SearchBot_results_for_Title.txt 2130706433 5000 4"
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 1 and summary.failed_searches == 0
+    assert seen["max_seconds"] == pytest.approx(0.1)
+
+
+def test_run_search_long_result_archive_filename_parses_as_zip(tmp_path, monkeypatch):
+    long_name = f"SearchBot_results_for_ {'x' * 230}Title.txt.zip"
+
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "truncated"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("results.txt", "!Bsk J K Rowling - Unmatched.epub\n")
+        path.write_bytes(buf.getvalue())
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, long_name)
+    assert summary.candidates == 1 and summary.failed_searches == 0
+
+
+def test_run_search_aggregates_multiple_archive_text_members(tmp_path, monkeypatch):
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("a.txt", "!Bsk J K Rowling - First.epub\n")
+            zf.writestr("b.txt", "!Bsk J K Rowling - Second.epub\n")
+        path.write_bytes(buf.getvalue())
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt.zip")
+    assert summary.candidates == 2 and summary.failed_searches == 0
+
+
+def test_run_search_rejects_archive_with_too_many_text_members(tmp_path, monkeypatch):
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for index in range(21):
+                zf.writestr(f"m{index}.txt", "")
+        path.write_bytes(buf.getvalue())
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt.zip")
+    assert summary.candidates == 0 and summary.failed_searches == 1
+
+
+def test_run_search_rejects_oversized_plain_text_results(tmp_path, monkeypatch):
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_bytes(b"x" * (1024 * 1024 + 1))
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt")
+    assert summary.candidates == 0 and summary.failed_searches == 1
+
+
+def test_run_search_rejects_unreadable_results_path(tmp_path, monkeypatch):
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        return dest / "missing.txt"
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt")
+    assert summary.candidates == 0 and summary.failed_searches == 1
+
+
+def test_run_search_detected_bot_requires_current_notice_for_private_archive(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path, '      search_command: ""\n')
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+    monkeypatch.setattr("bookarr.runner.download_offer", lambda *a, **k: called.append(True))
+
+    def on_send(network, target, text):
+        if text == "@search Mixed":
+            irc.events.append(IrcMessage(network, "SearchOok", target, "xdcc #7 Author - Other.epub"))
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    "DCC SEND SearchBot_results_for_Mixed.txt 2130706433 5000 4",
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Mixed")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 1 and summary.failed_searches == 0 and called == []
+
+
+def test_run_search_ignores_archive_at_reply_window_boundary(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path, '      search_bot: "SearchOok"\n')
+    ft = FakeTime()
+    called = []
+
+    class DeadlineIrc(FakeIrcGateway):
+        def get_event(self, timeout=None):
+            if timeout == 0:
+                return None
+            ft.now = 1.0
+            return super().get_event(timeout)
+
+    irc = DeadlineIrc([("undernet", "#Bookz")])
+    monkeypatch.setattr("bookarr.runner.download_offer", lambda *a, **k: called.append(True))
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(IrcMessage(network, "SearchOok", "bookarr", "DCC SEND results.zip 2130706433 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 0 and summary.failed_searches == 0 and called == []
+
+
+def test_run_search_ignores_duplicate_archive_offer(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+
+    def fake_download_offer(offer, dest, **kwargs):
+        called.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_text("!Bsk J K Rowling - Unmatched.epub\n", encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            offer = "DCC SEND SearchBot_results_for_Title.txt 2130706433 5000 4"
+            irc.events.append(IrcMessage(network, "SearchOok", "bookarr", offer))
+            irc.events.append(IrcMessage(network, "SearchOok", "bookarr", offer.replace(" 5000 ", " 5001 ")))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert called == ["SearchBot_results_for_Title.txt"]
+    assert summary.candidates == 1 and summary.failed_searches == 0
+
+
+def test_run_search_ignores_auto_private_archive_on_ambiguous_multi_channel_network(tmp_path, monkeypatch):
+    from loguru import logger
+
+    (tmp_path / "configs").mkdir(exist_ok=True)
+    (tmp_path / "configs" / "bookarr.yaml").write_text(
+        """wait:
+  search_seconds: 1
+  download_seconds: 1
+  search_reply_seconds: 1
+  dcc_offer_seconds: 1
+  dcc_idle_seconds: 1
+irc:
+  channels:
+    - name: "#Bookz"
+      network: undernet
+    - name: "#Other"
+      network: undernet
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(None, project_root=tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz"), ("undernet", "#Other")])
+    called = []
+    queued = {"done": False}
+
+    def fake_download_offer(offer, dest, **kwargs):
+        called.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_text("!Bsk J K Rowling - Unmatched.epub\n", encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Title" and not queued["done"]:
+            queued["done"] = True
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    "DCC SEND SearchBot_results_for_Title.txt 2130706433 5000 4",
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    "DCC SEND SearchBot_results_for_Title.txt 2130706433 5001 4",
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
+    try:
+        summary = run_search(
+            cfg,
+            [Query("title", "Title")],
+            irc=irc,
+            repository=repo,
+            metadata_reader=lambda p: ("Author", "Title"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    warnings = [line for line in logged if "ignoring search results archive" in line.lower()]
+    assert len(warnings) == 1
+    assert summary.candidates == 0 and summary.failed_searches == 0 and called == []
+
+
+def test_run_search_rejects_forged_strict_notice_from_arbitrary_sender(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+    monkeypatch.setattr("bookarr.runner.download_offer", lambda *a, **k: called.append(True))
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "attacker",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "attacker",
+                    "bookarr",
+                    "DCC SEND SearchBot_results_for_Title.txt.zip 2130706433 5000 4",
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 0 and summary.failed_searches == 0 and called == []
+
+
+def test_run_search_does_not_trust_self_certifying_archive_event(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+    monkeypatch.setattr("bookarr.runner.download_offer", lambda *a, **k: called.append(True))
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "attacker",
+                    "bookarr",
+                    'DCC SEND SearchBot_results_for_ <<SearchBot>> Your search for "Title" has been accepted.zip 2130706433 5000 4',
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 0 and summary.failed_searches == 0 and called == []
+
+
+def test_run_search_rejects_archive_whose_text_members_exceed_total_cap(tmp_path, monkeypatch):
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("a.txt", "A" * (600 * 1024))
+            zf.writestr("b.txt", "B" * (600 * 1024))
+        path.write_bytes(buf.getvalue())
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt.zip")
+    assert summary.candidates == 0 and summary.failed_searches == 1
+
+
+def test_run_search_parses_misnamed_zip_results_archive(tmp_path, monkeypatch):
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("results.txt", "!Bsk J K Rowling - Unmatched.epub\n")
+        path.write_bytes(buf.getvalue())
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt")
+    assert summary.candidates == 1 and summary.failed_searches == 0
+
+
+def test_run_search_reoffers_archive_after_transient_failure(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    attempts = []
+
+    def fake_download_offer(offer, dest, **kwargs):
+        attempts.append(offer.filename)
+        if len(attempts) == 1:
+            raise OSError("temporary dcc failure")
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_text("!Bsk J K Rowling - Unmatched.epub\n", encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            offer = "DCC SEND SearchBot_results_for_Title.txt 2130706433 5000 4"
+            irc.events.append(IrcMessage(network, "SearchOok", "bookarr", offer))
+            irc.events.append(IrcMessage(network, "SearchOok", "bookarr", offer))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert attempts == ["SearchBot_results_for_Title.txt", "SearchBot_results_for_Title.txt"]
+    assert summary.candidates == 1 and summary.failed_searches == 1
+
+
+def test_run_search_warns_once_for_repeated_untrusted_archive(tmp_path, monkeypatch):
+    from loguru import logger
+
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+    monkeypatch.setattr("bookarr.runner.download_offer", lambda *a, **k: called.append(True))
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            offer = "DCC SEND results.zip 2130706433 5000 4"
+            irc.events.append(IrcMessage(network, "attacker", "bookarr", offer))
+            irc.events.append(IrcMessage(network, "attacker", "bookarr", offer))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
+    try:
+        summary = run_search(
+            cfg,
+            [Query("title", "Title")],
+            irc=irc,
+            repository=repo,
+            metadata_reader=lambda p: ("Author", "Title"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    warnings = [line for line in logged if "ignoring search results archive" in line.lower()]
+    assert len(warnings) == 1
+    assert summary.candidates == 0 and called == []
+
+
+def test_run_backlog_downloads_archive_trigger_into_author_folder(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    library = tmp_path / "lib"
+    (library / "Author").mkdir(parents=True)
+    (library / "Author" / "Owned.epub").write_bytes(b"corrupt")
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    called = []
+
+    def fake_download_offer(offer, dest, **kwargs):
+        called.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_text("!Bsk Author - Backlog Book.epub\n", encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Author":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Author" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    "DCC SEND SearchBot_results_for_Author.txt 2130706433 5000 4",
+                )
+            )
+        elif text == "!Bsk Author - Backlog Book.epub":
+            irc.events.append(IrcMessage(network, "Bsk", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"bookdata")
+        return path
+
+    def read_meta(path):
+        if path.name == "Owned.epub":
+            return ("Author", "Owned")
+        return ("Author", "Backlog Book")
+
+    summary = run_backlog(
+        cfg,
+        [library],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.queries == 1 and summary.candidates == 1 and summary.downloaded == 1
+    assert summary.failed_searches == 0
+    assert called == ["SearchBot_results_for_Author.txt"]
+    assert (library / "Author" / "Backlog Book.epub").read_bytes() == b"bookdata"
+    assert ("undernet", "#Bookz", "!Bsk Author - Backlog Book.epub") in irc.sent
+
+
+def test_run_search_reads_plain_text_under_zip_offer_name(tmp_path, monkeypatch):
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        path.write_text("!Bsk J K Rowling - Unmatched.epub\n", encoding="utf-8")
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt.zip")
+    assert summary.candidates == 1 and summary.failed_searches == 0
+
+
+def test_run_search_archive_works_on_multi_channel_network_with_search_bot(tmp_path, monkeypatch):
+    (tmp_path / "configs").mkdir(exist_ok=True)
+    (tmp_path / "configs" / "bookarr.yaml").write_text(
+        """wait:
+  search_seconds: 1
+  download_seconds: 1
+  search_reply_seconds: 1
+  dcc_offer_seconds: 1
+  dcc_idle_seconds: 1
+irc:
+  channels:
+    - name: "#Bookz"
+      network: undernet
+      search_bot: SearchOok
+    - name: "#Other"
+      network: undernet
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(None, project_root=tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz"), ("undernet", "#Other")])
+    called = []
+    queued = {"done": False}
+
+    def fake_download_offer(offer, dest, **kwargs):
+        called.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_text("!Bsk J K Rowling - Unmatched.epub\n", encoding="utf-8")
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Title" and not queued["done"]:
+            queued["done"] = True
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Title" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    "DCC SEND results.txt 2130706433 5000 4",
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert called == ["results.txt"]
+    assert summary.candidates == 1 and summary.failed_searches == 0
+
+
+def test_run_search_reports_encrypted_results_archive(tmp_path, monkeypatch):
+    from loguru import logger
+
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("results.txt", "!Bsk J K Rowling - Unmatched.epub\n")
+        data = bytearray(buf.getvalue())
+        data[6] |= 1
+        central = data.find(b"PK\x01\x02")
+        data[central + 8] |= 1
+        path.write_bytes(bytes(data))
+        return path
+
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
+    try:
+        summary = _run_archive_case(
+            tmp_path,
+            monkeypatch,
+            fake_download_offer,
+            "SearchBot_results_for_Title.txt.zip",
+        )
+    finally:
+        logger.remove(handler_id)
+    assert summary.candidates == 0 and summary.failed_searches == 1
+    assert any("invalid search results zip archive" in line.lower() for line in logged)
+
+
+def test_run_search_reports_corrupt_deflate_results_archive(tmp_path, monkeypatch):
+    from loguru import logger
+
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("results.txt", "!Bsk J K Rowling - Unmatched.epub\n" * 40)
+        data = bytearray(buf.getvalue())
+        name_length = int.from_bytes(data[26:28], "little")
+        extra_length = int.from_bytes(data[28:30], "little")
+        data_start = 30 + name_length + extra_length
+        data[data_start : data_start + 4] = b"\xff\xff\xff\xff"
+        path.write_bytes(bytes(data))
+        return path
+
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
+    try:
+        summary = _run_archive_case(
+            tmp_path,
+            monkeypatch,
+            fake_download_offer,
+            "SearchBot_results_for_Title.txt.zip",
+        )
+    finally:
+        logger.remove(handler_id)
+    assert summary.candidates == 0 and summary.failed_searches == 1
+    assert any("invalid search results zip archive" in line.lower() for line in logged)
+
+
+def test_run_search_does_not_warn_ambiguous_when_network_has_configured_search_bot(tmp_path, monkeypatch):
+    from loguru import logger
+
+    (tmp_path / "configs").mkdir(exist_ok=True)
+    (tmp_path / "configs" / "bookarr.yaml").write_text(
+        """wait:
+  search_seconds: 1
+  download_seconds: 1
+  search_reply_seconds: 1
+  dcc_offer_seconds: 1
+  dcc_idle_seconds: 1
+irc:
+  channels:
+    - name: "#Bookz"
+      network: undernet
+      search_bot: SearchOok
+    - name: "#Other"
+      network: undernet
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(None, project_root=tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz"), ("undernet", "#Other")])
+    called = []
+    monkeypatch.setattr("bookarr.runner.download_offer", lambda *a, **k: called.append(True))
+
+    def on_send(network, target, text):
+        if text == "@search Title" and target == "#Other":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    "DCC SEND SearchBot_results_for_Title.txt 2130706433 5000 4",
+                )
+            )
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
+    try:
+        summary = run_search(
+            cfg,
+            [Query("title", "Title")],
+            irc=irc,
+            repository=repo,
+            metadata_reader=lambda p: ("Author", "Title"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert summary.candidates == 0 and called == []
+    assert not any("multiple configured channels" in line.lower() for line in logged)
+
+
+def test_run_search_decodes_cp1252_archive_text(tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_bytes("!Bsk Author - Café.epub\n".encode("cp1252"))
+        return path
+
+    monkeypatch.setattr("bookarr.runner.download_offer", fake_download_offer)
+
+    def on_send(network, target, text):
+        if text == "@search Café":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    '<<SearchBot>> Your search for "Café" has been accepted. Searching...',
+                )
+            )
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "SearchOok",
+                    "bookarr",
+                    "DCC SEND SearchBot_results_for_Cafe.txt 2130706433 5000 4",
+                )
+            )
+        elif text == "!Bsk Author - Café.epub":
+            irc.events.append(IrcMessage(network, "Bsk", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("title", "Café")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Café"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 1 and summary.downloaded == 1 and summary.failed_searches == 0
+    assert ("undernet", "#Bookz", "!Bsk Author - Café.epub") in irc.sent
+
+
+def test_run_search_strips_utf8_bom_from_archive_text(tmp_path, monkeypatch):
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_bytes(b"\xef\xbb\xbf!Bsk J K Rowling - Unmatched.epub\n")
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt")
+    assert summary.candidates == 1 and summary.failed_searches == 0
+
+
+def test_run_search_accepts_archive_offer_at_exact_size_cap(tmp_path, monkeypatch):
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_text("!Bsk J K Rowling - Unmatched.epub\n", encoding="utf-8")
+        return path
+
+    summary = _run_archive_case(
+        tmp_path,
+        monkeypatch,
+        fake_download_offer,
+        "SearchBot_results_for_Title.txt",
+        offer_size=5 * 1024 * 1024,
+    )
+    assert summary.candidates == 1 and summary.failed_searches == 0
+
+
+def test_run_search_accepts_archive_with_exact_member_cap(tmp_path, monkeypatch):
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("m0.txt", "!Bsk J K Rowling - Unmatched.epub\n")
+            for index in range(1, 20):
+                zf.writestr(f"m{index}.txt", "")
+        path.write_bytes(buf.getvalue())
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt.zip")
+    assert summary.candidates == 1 and summary.failed_searches == 0
+
+
+def test_run_search_accepts_archive_at_exact_extracted_total_cap(tmp_path, monkeypatch):
+    line = "!Bsk J K Rowling - Unmatched.epub\n"
+    payload = line + "x" * (1024 * 1024 - len(line))
+
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.zip"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("results.txt", payload)
+        path.write_bytes(buf.getvalue())
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt.zip")
+    assert summary.candidates == 1 and summary.failed_searches == 0
+
+
+def test_run_search_accepts_plain_text_at_exact_size_cap(tmp_path, monkeypatch):
+    line = "!Bsk J K Rowling - Unmatched.epub\n"
+    payload = line + "x" * (1024 * 1024 - len(line))
+
+    def fake_download_offer(offer, dest, **kwargs):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / "results.txt"
+        path.write_text(payload, encoding="utf-8")
+        return path
+
+    summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt")
+    assert summary.candidates == 1 and summary.failed_searches == 0

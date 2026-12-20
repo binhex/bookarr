@@ -86,29 +86,50 @@ class PackRepository:
             session.commit()
             return record
 
-    def mark_downloading(self, record_id: int) -> PackRecord:
-        """Mark a pack as downloading and increment its attempt count."""
+    def mark_downloading(self, record_id: int, *, preserve_completed: bool = False) -> PackRecord:
+        """Mark a pack as downloading and increment its attempt count.
+
+        When ``preserve_completed`` is set and the record is already completed, its completed
+        status and destination stay intact until a replacement download succeeds.
+        """
         with self._session_factory() as session:
             record = self._get_record(session, record_id)
-            record.status = "downloading"
+            if not (preserve_completed and record.status == "completed"):
+                record.status = "downloading"
             record.attempts += 1
             record.updated_at = datetime.now(UTC)
             session.commit()
             return record
 
-    def mark_completed(self, record_id: int, destination_path: Path) -> None:
-        """Mark a pack as completed and record its destination."""
+    def mark_completed(
+        self,
+        record_id: int,
+        destination_path: Path,
+        *,
+        filename: str | None = None,
+        author: str | None = None,
+        title: str | None = None,
+    ) -> None:
+        """Mark a pack as completed and record its destination and optional current metadata."""
         with self._session_factory() as session:
             record = self._get_record(session, record_id)
             record.status = "completed"
+            if filename is not None:
+                record.filename = filename
+                record.author = author
+                record.title = title
             record.destination_path = str(destination_path)
             record.last_error = None
             session.commit()
 
-    def mark_failed(self, record_id: int, error: str) -> None:
-        """Mark a pack as failed and record the error."""
+    def mark_failed(self, record_id: int, error: str, *, preserve_completed: bool = False) -> None:
+        """Mark a pack as failed and record the error unless preserving a completed record."""
         with self._session_factory() as session:
             record = self._get_record(session, record_id)
+            if preserve_completed and record.status == "completed":
+                record.last_error = error
+                session.commit()
+                return
             record.status = "failed"
             record.last_error = error
             session.commit()

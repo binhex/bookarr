@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 import struct
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -111,10 +112,23 @@ def _check_offer_size(size: int) -> None:
         raise XdccError(f"DCC offer size {size} exceeds the 4 GiB limit")
 
 
-def _receive_to_part(connection: socket.socket, part_path: Path, offer: DccOffer) -> int:
+def _receive_to_part(
+    connection: socket.socket,
+    part_path: Path,
+    offer: DccOffer,
+    *,
+    idle_timeout: float | None = None,
+    deadline: float | None = None,
+) -> int:
     total = 0
     with part_path.open("wb") as handle:
         while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise XdccError("DCC transfer timed out")
+                if idle_timeout is not None:
+                    connection.settimeout(min(idle_timeout, remaining))
             chunk = connection.recv(65536)
             if not chunk:
                 break
@@ -136,8 +150,10 @@ def download_offer(
     connect_timeout: float = 30.0,
     allow_private_hosts: bool = False,
     expected_suffix: str = "",
+    max_seconds: float | None = None,
 ) -> Path:
     """Download a DCC offer into destination_dir and return the completed hidden temp path."""
+    deadline = time.monotonic() + max_seconds if max_seconds is not None else None
     _check_offer_size(offer.size)
     _validate_dcc_host(offer.host, allow_private_hosts)
     destination_dir.mkdir(parents=True, exist_ok=True)
@@ -145,9 +161,12 @@ def download_offer(
     part_path = destination_dir / f".{uuid4().hex}-{temp_name}.part"
     final_path = part_path.with_suffix("")
     try:
-        with socket.create_connection((offer.host, offer.port), timeout=connect_timeout) as connection:
+        timeout = connect_timeout
+        if deadline is not None:
+            timeout = min(connect_timeout, max(0.001, deadline - time.monotonic()))
+        with socket.create_connection((offer.host, offer.port), timeout=timeout) as connection:
             connection.settimeout(idle_timeout)
-            total = _receive_to_part(connection, part_path, offer)
+            total = _receive_to_part(connection, part_path, offer, idle_timeout=idle_timeout, deadline=deadline)
         if total != offer.size:
             raise XdccError(f"DCC transfer size mismatch: expected {offer.size}, got {total}")
         part_path.replace(final_path)

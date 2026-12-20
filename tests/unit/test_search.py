@@ -15,7 +15,9 @@ from bookarr.search import (
     build_candidate_groups,
     candidate_matches_query,
     default_parse_result,
+    parse_search_results_text,
 )
+from bookarr.xdcc import DccOffer
 
 pytestmark = pytest.mark.unit
 
@@ -187,3 +189,179 @@ def test_custom_pattern_with_invalid_bot_group_is_ignored():
     )
     assert state.parse(msg("1 Book.epub bad bot")) is None
     assert state.parse(msg("1 Book.epub bad\rbot")) is None
+
+
+def test_parse_search_results_text_live_format():
+    text = (
+        "Search results from SearchBot\n"
+        "!Bsk J K Rowling - The Ickabog.epub  ::INFO:: 6.7MB\n"
+        "!Ook J K Rowling - The Ickabog (UK) (epub).epub  ::INFO:: 362KB ::HASH:: abc\n"
+        "!Ook J K Rowling - The Ickabog (UK) (epub).rar\n"
+        "!Oatmeal J K Rowling - The Ickabog.epub\n"
+        "!Bsk Bad\x01Name.epub\n"
+    )
+    candidates = parse_search_results_text(text, network="undernet", channel="#Bookz")
+    assert [(c.bot, c.filename, c.title, c.author) for c in candidates] == [
+        ("Bsk", "J K Rowling - The Ickabog.epub", "The Ickabog", "J K Rowling"),
+        ("Ook", "J K Rowling - The Ickabog (UK) (epub).epub", "The Ickabog", "J K Rowling"),
+        ("Oatmeal", "J K Rowling - The Ickabog.epub", "The Ickabog", "J K Rowling"),
+    ]
+    assert all(c.network == "undernet" and c.channel == "#Bookz" for c in candidates)
+    assert candidates[0].request == "!Bsk J K Rowling - The Ickabog.epub"
+    assert candidates[0].request_target == "#Bookz"
+    assert candidates[0].pack_number == 1788900606287462975
+    assert candidates[0].pack_number != candidates[2].pack_number
+
+
+def test_parse_search_results_text_rejects_overlong_trigger():
+    filename = "A" * 600 + ".epub"
+    assert parse_search_results_text(f"!Bsk {filename}\n", network="undernet", channel="#Bookz") == []
+
+
+def test_parse_search_results_text_rejects_near_limit_trigger_with_prefix_margin():
+    filename = "A" * 430 + ".epub"
+    assert parse_search_results_text(f"!Bsk {filename}\n", network="undernet", channel="#Bookz") == []
+
+
+def test_parse_search_results_text_worst_case_prefix_boundary():
+    accepted = "A" * 165 + ".epub"
+    rejected = "A" * 166 + ".epub"
+    assert len(parse_search_results_text(f"!Bsk {accepted}\n", network="undernet", channel="#Bookz")) == 1
+    assert parse_search_results_text(f"!Bsk {rejected}\n", network="undernet", channel="#Bookz") == []
+
+
+def test_annotated_live_result_matches_title_query_and_owned_book():
+    candidates = parse_search_results_text(
+        "!Ook J K Rowling - The Ickabog (UK) (epub).epub\n", network="undernet", channel="#Bookz"
+    )
+    assert candidates[0].title == "The Ickabog"
+    groups = build_candidate_groups(Query("title", "The Ickabog"), candidates, [])
+    assert len(groups) == 1 and groups[0].candidates == (candidates[0],)
+    owned = [OwnedBook(Path("/lib/ickabog.epub"), "The Ickabog", "J K Rowling", ".epub")]
+    assert build_candidate_groups(Query("title", "The Ickabog"), candidates, owned) == []
+
+
+def test_annotated_title_stripping_preserves_non_format_parentheses():
+    candidates = parse_search_results_text(
+        "!Bsk Frank Herbert - Dune (Dune Chronicles, Book 1).epub\n", network="undernet", channel="#Bookz"
+    )
+    assert candidates[0].title == "Dune (Dune Chronicles, Book 1)"
+    groups = build_candidate_groups(Query("title", "Dune (Dune Chronicles, Book 1)"), candidates, [])
+    assert len(groups) == 1
+
+
+def test_pinned_bot_notice_strips_italic_formatting():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok", '<<SearchBot>> Your search for "\x1dTitle\x1d" has been accepted. Searching...', "Title"
+    )
+    assert state.trusts_private_sender("SearchOok")
+
+
+def test_parse_search_results_text_rejects_invalid_bot_entries():
+    text = "!bad@bot Author - Title.epub\n!1bot Author - Title.epub\n!okbot Short.epub\n"
+    candidates = parse_search_results_text(text, network="undernet", channel="#Bookz")
+    assert [c.bot for c in candidates] == ["okbot"]
+
+
+def test_private_sender_observation_requires_live_notice_shape_and_query():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet", search_command=""))
+    state.observe_private_sender("attacker", "searching for Title results", "Title")
+    assert not state.trusts_private_sender("attacker")
+    state.observe_private_sender(
+        "SearchOok", '<<SearchBot>> Your search for "Other" has been accepted. Searching...', "Title"
+    )
+    assert not state.trusts_private_sender("SearchOok")
+    state.observe_private_sender(
+        "SearchOok",
+        '<<SearchBot>> Your search for "\x0312,09Title\x0301,09" has been accepted. Searching...',
+        "Title",
+    )
+    assert state.trusts_private_sender("searcHOOK")
+
+
+def test_private_sender_observation_rejects_invalid_bot_and_channel_detected():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet", search_command=""))
+    state.observe_private_sender(
+        "bad\rnick", '<<SearchBot>> Your search for "Title" has been accepted. Searching...', "Title"
+    )
+    assert not state.trusts_private_sender("bad\rnick")
+    custom = ChannelSearchState(ChannelConfig("#Custom", "undernet"))
+    custom.observe_private_sender(
+        "SearchOok", '<<SearchBot>> Your search for "Title" has been accepted. Searching...', "Title"
+    )
+    assert not custom.trusts_private_sender("SearchOok")
+    auto = ChannelSearchState(ChannelConfig("#Bookz", "undernet", search_command=""))
+    assert auto.parse(msg("xdcc #5 First.epub", sender="BotX")) is not None
+    assert not auto.trusts_private_sender("botx")
+
+
+def test_private_sender_observation_requires_bot_marker_and_pinned_sender():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet", search_command=""))
+    state.observe_private_sender("attacker", '>> Your search for "Title" has been accepted', "Title")
+    assert not state.trusts_private_sender("attacker")
+    state.observe_private_sender("Oatmeal", '>> Searching for "Title". Please wait.', "Title")
+    assert not state.trusts_private_sender("Oatmeal")
+    state.observe_private_sender("SearchOok", '>> Searching for "Title". Please wait.', "Title")
+    assert state.trusts_private_sender("SearchOok")
+
+
+def test_pinned_bot_notice_accepts_single_quoted_query():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok", "<<SearchBot>> Your search for 'Title' has been accepted. Searching...", "Title"
+    )
+    assert state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_trust_requires_configured_or_pinned_default_bot():
+    custom = ChannelSearchState(ChannelConfig("#Custom", "undernet", search_bot="MyBot"))
+    assert custom.trusts_private_sender("mybot")
+    default_ebooks = ChannelSearchState(ChannelConfig("#ebooks", "irchighway"))
+    default_ebooks.observe_private_sender(
+        "Search", '<<SearchBot>> Your search for "Title" has been accepted. Searching...', "Title"
+    )
+    assert default_ebooks.trusts_private_sender("search")
+    default_ebooks.observe_private_sender(
+        "SearchOok", '<<SearchBot>> Your search for "Title" has been accepted. Searching...', "Title"
+    )
+    assert not default_ebooks.trusts_private_sender("SearchOok")
+
+
+def test_pinned_bot_notice_requires_quoted_query_phrase_and_marker():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender("SearchOok", "<<SearchBot>> Your search for Title", "Title")
+    assert not state.trusts_private_sender("SearchOok")
+    state.observe_private_sender("SearchOok", '<<SearchBot>> "Title" results', "Title")
+    assert not state.trusts_private_sender("SearchOok")
+    state.observe_private_sender("SearchOok", 'Your search for "Title" has been accepted', "Title")
+    assert not state.trusts_private_sender("SearchOok")
+
+
+def test_private_bot_trust_expires_between_queries():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet", search_command=""))
+    state.observe_private_sender(
+        "SearchOok", '<<SearchBot>> Your search for "Title" has been accepted. Searching...', "Title"
+    )
+    assert state.trusts_private_sender("SearchOok")
+    state.begin_query()
+    assert not state.trusts_private_sender("SearchOok")
+
+
+def test_dedupe_dedupes_same_bot_pack_with_different_filenames():
+    first = Candidate("undernet", "#Bookz", "bot1", 101, "Author - Title.epub", "Title", "Author")
+    second = Candidate("undernet", "#Bookz", "bot1", 101, "Author - Title (2).epub", "Title", "Author")
+    groups = build_candidate_groups(Query("title", "Title"), [first, second], [])
+    assert len(groups) == 1 and [c.filename for c in groups[0].candidates] == ["Author - Title.epub"]
+
+
+def test_archive_offer_claims_and_warnings_reset_between_queries():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    offer = DccOffer("SearchBot_results_for_Title.txt", "127.0.0.1", 5000, 4)
+    assert state.claim_archive_offer("SearchOok", offer)
+    assert not state.claim_archive_offer("SearchOok", offer)
+    assert state.claim_archive_warning("attacker", offer)
+    assert not state.claim_archive_warning("attacker", offer)
+    state.begin_query()
+    assert state.claim_archive_offer("SearchOok", offer)
+    assert state.claim_archive_warning("attacker", offer)

@@ -218,7 +218,8 @@ can be unit-tested with fakes.
   author/title pairing or cross-product). One pack per requested title is requested.
 - Before requesting packs, the search output dir is scanned with the library scanner; candidates
   matching owned books there are skipped so repeat runs do not redownload. A pack already recorded
-  as `completed` in the database is also skipped.
+  as `completed` in the database is skipped only when its recorded filename matches the candidate
+  and its destination still exists under the current target root.
 - Search downloads are saved flat into the output dir as `<Author> - <Title>.<ext>` (author/title
   from embedded metadata after download, falling back to the candidate's parsed values).
 
@@ -247,7 +248,16 @@ can be unit-tested with fakes.
   candidate reply is recorded as that channel's search bot for the run, and only messages from that
   nick are then parsed for that channel's results.
 - Unparseable reply lines are logged at debug level and ignored. Candidates are deduplicated by
-  `(bot, pack number)`.
+  `(network, bot, pack number)`.
+- Live SearchBot private results archives: when a channel bot replies with a private DCC
+  `.txt`/`.zip` results archive, Bookarr downloads it within the remaining reply window, enforces
+  archive size (5 MiB), extracted-text (1 MiB), and member-count (20 `.txt` entries) caps, parses
+  `!Bot filename` result lines, and sends each `!Bot filename` trigger to the channel. Archive offers
+  are accepted only from a configured `search_bot`, or from the pinned default channel bot
+  (`SearchOok` on `#Bookz`/undernet, `Search` on `#ebooks`/irchighway) after a current-query private
+  notice; custom channels without `search_bot` and ambiguous multi-channel networks ignore private
+  archives. Seen and warned offers reset per query; a failed download releases the offer claim for
+  re-offer.
 
 ### Candidate selection and pack downloads
 
@@ -255,9 +265,11 @@ can be unit-tested with fakes.
   valid candidate in arrival order and requests it. Only if that request fails does it try the
   next candidate (serial fallback). No two pack requests for the same normalized title run
   concurrently.
-- Pack request message: `PRIVMSG <bot> :xdcc send #<pack>`. The bot's CTCP `DCC SEND <filename>
-  <ip> <port> <size>` offer must arrive within `wait.dcc_offer_seconds`; the transfer stalls if no
-  data arrives for `wait.dcc_idle_seconds`.
+- Default pack request message: `PRIVMSG <bot> :xdcc send #<pack>`. Live results-archive
+  candidates instead send `PRIVMSG <channel> :!<bot> <filename>` to the channel and expect the
+  resulting DCC book offer from that bot. DCC offers must arrive within `wait.dcc_offer_seconds`;
+  transfers stall if no data arrives for `wait.dcc_idle_seconds`, and archive downloads are bounded
+  by the remaining search reply window.
 - Downloads are strictly sequential: one pack is requested and transferred to completion or
   failure before the next pack request is sent.
 - Data is written to a `.part` temporary file in the destination directory and renamed only after
@@ -296,9 +308,11 @@ can be unit-tested with fakes.
   `attempts`, `last_error`, `created_at`, `updated_at`; unique on
   `(network, channel, bot, pack_number)`.
 - Planned downloads are inserted as `pending`; the pending queue is the set of `pending` rows.
-  On process startup, rows left in `downloading` are reset to `pending`. `completed` rows are
-  never requested again; `failed` rows may become `pending` again when the same candidate is
-  selected in a later run.
+  On process startup, rows left in `downloading` are reset to `pending`. A `completed` row is skipped
+  only when its recorded filename matches the candidate and its destination exists under the current
+  target root; a successful replacement refreshes filename/author/title and destination, while a
+  failed replacement preserves the previous `completed` row and stores its error. `failed` rows may
+  become `pending` again when the same candidate is selected in a later run.
 
 ## Testing Strategy
 
