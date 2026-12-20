@@ -44,7 +44,7 @@ Run backlog mode on a schedule with a five-field cron expression:
 bookarr backlog --library "/books/scifi" --schedule "0 4 * * *"
 ```
 
-Use a custom configuration file with `--config` (no config file is shipped by default; create one wherever you prefer):
+On the first valid `search` or `backlog` run, Bookarr generates `configs/bookarr.yaml` with all built-in defaults if it is missing. Use `--config` to choose another path; a missing file is created there (including parent directories) after command inputs validate, and existing files are never overwritten. Relative `--config` paths resolve against the project root:
 
 ```bash
 bookarr --config path/to/your-bookarr.yaml search --title "Dune"
@@ -54,7 +54,8 @@ bookarr --config path/to/your-bookarr.yaml search --title "Dune"
 
 Global options can be placed before the subcommand and override the YAML configuration and built-in defaults:
 
-- `--config <path>`: YAML configuration file (defaults to `configs/bookarr.yaml` when present).
+- `--config <path>`: YAML configuration file (defaults to `configs/bookarr.yaml`; generated with defaults on the first valid `search` or `backlog` run if absent; existing files are never overwritten; relative paths resolve against the project root).
+- `--nick <nick>`: IRC nickname overriding `irc.nick` (default `bookarr`); runtime-only and not written into generated config.
 - `--database-path <path>`: SQLite database path (default `db/Bookarr.db`).
 - `--log-level <level>`: `DEBUG`, `INFO`, `SUCCESS`, `WARNING` or `ERROR` (default `INFO`).
 - `--log-path <path>`: log file path (default `logs/bookarr.log`).
@@ -73,13 +74,14 @@ Defaults:
 - IRC channels: Undernet `#Bookz` and IRCHighWay `#ebooks`, both using `@search {query}`.
 - Waits: `10` seconds after sending a search and `10` seconds between download requests.
 - No NickServ authentication, no TLS, and no passive or resumed DCC transfers.
+- IRC nickname rejection: a rejected nickname (`nicknameinuse`, `erroneusnickname`, `nickcollision`) is reported with the network, nickname and rejection reason; Bookarr does not fall back to alternate nicknames, skips the failed network and continues other networks.
 - DCC offers to loopback/private/link-local/multicast/reserved hosts are rejected by default.
 - License: GPL-3.0-only (see `LICENSE`).
 - Supported e-book extensions: `.epub`, `.mobi`, `.azw`, `.azw3`, `.pdf`.
 
 ## YAML configuration
 
-All options have built-in defaults; `configs/bookarr.yaml` is loaded automatically when present, or pass `--config <path>`. CLI flags override YAML values. This example matches the built-in defaults (lists replace defaults wholesale when set):
+All options have built-in defaults; `configs/bookarr.yaml` is loaded automatically when present, or pass `--config <path>`. When missing, Bookarr generates it with all built-in defaults as plain YAML (no comments) on the first valid `search` or `backlog` run; existing files are never overwritten. CLI flags (including `--nick`) are runtime overrides: they override YAML values without rewriting the config file and are not written into a generated file. Failures during command input validation (queries, output directory, library paths, cron), `--help`/`--version`, and global config validation failures create no file. Startup failures detected only after validation and generation (for example an unwritable database path or directory) exit 1 and may leave the generated defaults file in place. This example matches the built-in defaults (lists replace defaults wholesale when set):
 
 ```yaml
 irc:

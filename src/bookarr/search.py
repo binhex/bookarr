@@ -173,6 +173,18 @@ def _is_valid_bot(value: str) -> bool:
     return True
 
 
+def _parse_pack_number(value: str | None) -> int | None:
+    if not value:
+        return None
+    try:
+        pack_number = int(value)
+    except ValueError:
+        return None
+    if not 1 <= pack_number <= 999_999:
+        return None
+    return pack_number
+
+
 class ChannelSearchState:
     """Per-channel search command template and reply parsing state."""
 
@@ -226,25 +238,21 @@ class ChannelSearchState:
             return None
         return build_candidate(message, bot, pack_number, filename, channel=self._channel.name)
 
+    def _pattern_bot(self, groups: dict[str, str | None], message: IrcMessage) -> str | None:
+        bot = message.sender if self._channel.search_command == "" else groups.get("bot") or message.sender
+        return bot if _is_valid_bot(bot) else None
+
     def _parse_pattern(self, message: IrcMessage) -> Candidate | None:
         match = self._pattern.search(message.text) if self._pattern is not None else None
         if match is None:
             return None
         groups = match.groupdict()
-        pack_text = groups.get("pack")
+        pack_number = _parse_pack_number(groups.get("pack"))
         filename = groups.get("filename")
-        if not pack_text or not filename:
+        if pack_number is None or not filename:
             return None
-        try:
-            pack_number = int(pack_text)
-        except ValueError:
-            return None
-        if not 1 <= pack_number <= 999_999:
-            return None
-        bot = groups.get("bot") or message.sender
-        if self._channel.search_command == "":
-            bot = message.sender
-        if not _is_valid_bot(bot):
+        bot = self._pattern_bot(groups, message)
+        if bot is None:
             return None
         return build_candidate(message, bot, pack_number, filename, channel=self._channel.name)
 

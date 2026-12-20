@@ -25,6 +25,8 @@ if TYPE_CHECKING:
     from bookarr.config import AppConfig, ChannelConfig
     from bookarr.db import PackRepository
     from bookarr.irc_client import IrcGateway
+    from bookarr.library import LibraryIndex
+    from bookarr.models import PackRecord
     from bookarr.search import Candidate, CandidateGroup
 
 
@@ -141,6 +143,21 @@ def _placement_metadata(metadata_reader: MetadataReader, temp: Path) -> tuple[tu
     return authors, meta_author or None, meta_title or None
 
 
+def _keep_existing_destination(
+    candidate: Candidate,
+    destination: Path,
+    temp: Path,
+    metadata_reader: MetadataReader,
+) -> tuple[Path, bool, str | None, str, tuple[str, ...]]:
+    logger.info("destination {} already exists; keeping existing file", destination)
+    temp.unlink(missing_ok=True)
+    existing_authors, existing_author, existing_title = _placement_metadata(metadata_reader, destination)
+    resolved_author = existing_author or candidate.author
+    resolved_title = existing_title or candidate.title
+    resolved_authors = existing_authors or ((resolved_author,) if resolved_author else ())
+    return destination, True, resolved_author, resolved_title, resolved_authors
+
+
 def _place_download(
     candidate: Candidate,
     offer: DccOffer,
@@ -164,16 +181,143 @@ def _place_download(
         author_dir=author_dir,
     )
     if destination.exists():
-        logger.info("destination {} already exists; keeping existing file", destination)
-        temp.unlink(missing_ok=True)
-        existing_authors, existing_author, existing_title = _placement_metadata(metadata_reader, destination)
-        resolved_author = existing_author or candidate.author
-        resolved_title = existing_title or candidate.title
-        resolved_authors = existing_authors or ((resolved_author,) if resolved_author else ())
-        return destination, True, resolved_author, resolved_title, resolved_authors
+        return _keep_existing_destination(candidate, destination, temp, metadata_reader)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp.replace(destination)
     return destination, False, author, title, authors
+
+
+def _path_within_target(path: Path, target_root: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(target_root.resolve())
+    except (OSError, ValueError):
+        return False
+
+
+def _completed_path(record: PackRecord) -> Path | None:
+    if record.status != "completed":
+        return None
+    if record.destination_path is None:
+        return None
+    return Path(record.destination_path)
+
+
+def _target_root(author_dir: Path | None, destination_dir: Path) -> Path:
+    return author_dir or destination_dir
+
+
+def _coalesce(value: str | None, fallback: str | None) -> str | None:
+    return value or fallback
+
+
+def _resolved_authors(metadata_authors: tuple[str, ...], author: str | None) -> tuple[str, ...]:
+    if metadata_authors:
+        return metadata_authors
+    if author:
+        return (author,)
+    return ()
+
+
+def _completed_pack_result(
+    record: PackRecord,
+    metadata_reader: MetadataReader,
+    destination_dir: Path,
+    author_dir: Path | None,
+) -> PackResult | None:
+    completed_path = _completed_path(record)
+    if completed_path is None:
+        return None
+    target_root = _target_root(author_dir, destination_dir)
+    if not _path_within_target(completed_path, target_root):
+        return None
+    if not completed_path.exists():
+        return None
+    authors, meta_author, meta_title = _placement_metadata(metadata_reader, completed_path)
+    resolved_author = _coalesce(meta_author, record.author)
+    resolved_title = _coalesce(meta_title, record.title)
+    resolved_authors = _resolved_authors(authors, resolved_author)
+    return PackResult(
+        True,
+        completed_path,
+        skipped=True,
+        author=resolved_author,
+        title=resolved_title,
+        authors=resolved_authors,
+    )
+
+
+def _fetch_download(
+    candidate: Candidate,
+    offer: DccOffer,
+    config: AppConfig,
+    destination_dir: Path,
+    downloader: Downloader | None,
+) -> Path:
+    extension = _safe_extension(offer.filename, candidate.filename)
+    if downloader is None:
+        return download_offer(
+            offer,
+            destination_dir,
+            idle_timeout=config.wait.dcc_idle_seconds,
+            allow_private_hosts=config.irc.allow_private_dcc,
+            expected_suffix=extension,
+        )
+    return downloader(offer, destination_dir, config.wait.dcc_idle_seconds)
+
+
+def _attempt_pack(
+    candidate: Candidate,
+    record: PackRecord,
+    *,
+    config: AppConfig,
+    irc: IrcGateway,
+    repository: PackRepository,
+    pacer: RequestPacer,
+    destination_dir: Path,
+    mode: Literal["search", "backlog"],
+    author_dir: Path | None,
+    downloader: Downloader | None,
+    metadata_reader: MetadataReader,
+    clock: Callable[[], float],
+) -> PackResult:
+    pacer.acquire(RequestClass.DOWNLOAD)
+    repository.mark_downloading(record.id)
+    _drain_pending_events(irc)
+    irc.send_message(candidate.network, candidate.bot, format_pack_request(candidate.pack_number))
+    offer = _wait_for_offer(irc, candidate, config.wait.dcc_offer_seconds, clock)
+    if offer is None:
+        raise XdccError("no DCC offer received")
+    temp = _fetch_download(candidate, offer, config, destination_dir, downloader)
+    try:
+        destination, kept_existing, resolved_author, resolved_title, resolved_authors = _place_download(
+            candidate, offer, temp, metadata_reader, destination_dir, mode, author_dir
+        )
+        repository.mark_completed(record.id, destination)
+        return PackResult(
+            True,
+            destination,
+            skipped=kept_existing,
+            author=resolved_author,
+            title=resolved_title,
+            authors=resolved_authors,
+        )
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _record_attempt_failure(
+    record_id: int,
+    exc: Exception,
+    repository: PackRepository,
+    config: AppConfig,
+    attempt: int,
+    sleeper: Callable[[float], None],
+) -> str:
+    last_error = str(exc)
+    repository.mark_failed(record_id, last_error)
+    if attempt < config.retry.pack_retries:
+        sleeper(config.retry.pack_backoff_seconds * 2**attempt)
+    return last_error
 
 
 def download_candidate(
@@ -207,73 +351,28 @@ def download_candidate(
             candidate.title,
         )
     )
-    if record.status == "completed" and record.destination_path is not None:
-        completed_path = Path(record.destination_path)
-        target_root = author_dir or destination_dir
-        try:
-            inside_target = completed_path.resolve().is_relative_to(target_root.resolve())
-        except (OSError, ValueError):
-            inside_target = False
-        if inside_target and completed_path.exists():
-            authors, meta_author, meta_title = _placement_metadata(metadata_reader, completed_path)
-            resolved_author = meta_author or record.author
-            resolved_title = meta_title or record.title
-            resolved_authors = authors or ((resolved_author,) if resolved_author else ())
-            return PackResult(
-                True,
-                completed_path,
-                skipped=True,
-                author=resolved_author,
-                title=resolved_title,
-                authors=resolved_authors,
-            )
-
+    completed = _completed_pack_result(record, metadata_reader, destination_dir, author_dir)
+    if completed is not None:
+        return completed
     last_error = "download failed"
     for attempt in range(config.retry.pack_retries + 1):
-        temp: Path | None = None
         try:
-            pacer.acquire(RequestClass.DOWNLOAD)
-            repository.mark_downloading(record.id)
-            _drain_pending_events(irc)
-            irc.send_message(candidate.network, candidate.bot, format_pack_request(candidate.pack_number))
-            offer = _wait_for_offer(irc, candidate, config.wait.dcc_offer_seconds, clock)
-            if offer is None:
-                raise XdccError("no DCC offer received")
-            extension = _safe_extension(offer.filename, candidate.filename)
-            if downloader is None:
-                temp = download_offer(
-                    offer,
-                    destination_dir,
-                    idle_timeout=config.wait.dcc_idle_seconds,
-                    allow_private_hosts=config.irc.allow_private_dcc,
-                    expected_suffix=extension,
-                )
-            else:
-                temp = downloader(offer, destination_dir, config.wait.dcc_idle_seconds)
-            destination, kept_existing, resolved_author, resolved_title, resolved_authors = _place_download(
-                candidate, offer, temp, metadata_reader, destination_dir, mode, author_dir
-            )
-            temp = None
-            repository.mark_completed(record.id, destination)
-            return PackResult(
-                True,
-                destination,
-                skipped=kept_existing,
-                author=resolved_author,
-                title=resolved_title,
-                authors=resolved_authors,
+            return _attempt_pack(
+                candidate,
+                record,
+                config=config,
+                irc=irc,
+                repository=repository,
+                pacer=pacer,
+                destination_dir=destination_dir,
+                mode=mode,
+                author_dir=author_dir,
+                downloader=downloader,
+                metadata_reader=metadata_reader,
+                clock=clock,
             )
         except Exception as exc:
-            if temp is not None:
-                temp.unlink(missing_ok=True)
-                temp = None
-            last_error = str(exc)
-            repository.mark_failed(record.id, last_error)
-            if attempt < config.retry.pack_retries:
-                sleeper(config.retry.pack_backoff_seconds * 2**attempt)
-        finally:
-            if temp is not None:
-                temp.unlink(missing_ok=True)
+            last_error = _record_attempt_failure(record.id, exc, repository, config, attempt, sleeper)
     logger.warning(
         "pack #{} from {} on {} failed after {} attempt(s): {}",
         candidate.pack_number,
@@ -303,16 +402,14 @@ def _drain_pending_events(irc: IrcGateway) -> None:
         pass
 
 
-def _collect_channel_candidates(
+def _send_search_request(
     channel_cfg: ChannelConfig,
     query: Query,
     irc: IrcGateway,
     pacer: RequestPacer,
     state: ChannelSearchState,
-    reply_seconds: float,
-    clock: Callable[[], float],
     summary: RunSummary,
-) -> list[Candidate]:
+) -> bool:
     pacer.acquire(RequestClass.SEARCH)
     _drain_pending_events(irc)
     try:
@@ -324,6 +421,36 @@ def _collect_channel_candidates(
     except Exception as exc:
         summary.failed_searches += 1
         logger.warning("IRC search send failed for {} {}: {}", channel_cfg.network, channel_cfg.name, exc)
+        return False
+    return True
+
+
+def _search_bot_event_matches(channel_cfg: ChannelConfig, event: IrcMessage) -> bool:
+    if event.sender.casefold() != channel_cfg.search_bot.casefold():
+        return False
+    wrong_channel = event.target.startswith(("#", "&")) and event.target.casefold() != channel_cfg.name.casefold()
+    return not wrong_channel
+
+
+def _event_matches_channel(channel_cfg: ChannelConfig, event: IrcMessage) -> bool:
+    if event.network != channel_cfg.network:
+        return False
+    if channel_cfg.search_bot:
+        return _search_bot_event_matches(channel_cfg, event)
+    return event.target.casefold() == channel_cfg.name.casefold()
+
+
+def _collect_channel_candidates(
+    channel_cfg: ChannelConfig,
+    query: Query,
+    irc: IrcGateway,
+    pacer: RequestPacer,
+    state: ChannelSearchState,
+    reply_seconds: float,
+    clock: Callable[[], float],
+    summary: RunSummary,
+) -> list[Candidate]:
+    if not _send_search_request(channel_cfg, query, irc, pacer, state, summary):
         return []
     deadline = clock() + reply_seconds
     candidates: list[Candidate] = []
@@ -331,14 +458,9 @@ def _collect_channel_candidates(
         event = irc.get_event(timeout=max(0.0, deadline - clock()))
         if event is None:
             break
-        if not isinstance(event, IrcMessage) or event.network != channel_cfg.network:
+        if not isinstance(event, IrcMessage):
             continue
-        if channel_cfg.search_bot:
-            if event.sender.casefold() != channel_cfg.search_bot.casefold():
-                continue
-            if event.target.startswith(("#", "&")) and event.target.casefold() != channel_cfg.name.casefold():
-                continue
-        elif event.target.casefold() != channel_cfg.name.casefold():
+        if not _event_matches_channel(channel_cfg, event):
             continue
         candidate = state.parse(event)
         if candidate is not None:
@@ -368,6 +490,30 @@ def _collect_candidates(
             )
         )
     return candidates
+
+
+def _record_group_success(
+    candidate: Candidate,
+    result: PackResult,
+    summary: RunSummary,
+    owned_books: list[OwnedBook],
+) -> None:
+    if not result.skipped:
+        summary.downloaded += 1
+    if result.destination_path is None:
+        return
+    owned_title = result.title or candidate.title
+    owned_author = result.author if result.author is not None else candidate.author
+    owned_authors = result.authors or ((owned_author,) if owned_author else ())
+    owned_books.append(
+        OwnedBook(
+            result.destination_path,
+            owned_title,
+            owned_author,
+            result.destination_path.suffix.lower(),
+            authors=owned_authors,
+        )
+    )
 
 
 def _execute_groups(
@@ -404,21 +550,7 @@ def _execute_groups(
                 clock=clock,
             )
             if result.success:
-                if not result.skipped:
-                    summary.downloaded += 1
-                if result.destination_path is not None:
-                    owned_title = result.title or candidate.title
-                    owned_author = result.author if result.author is not None else candidate.author
-                    owned_authors = result.authors or ((owned_author,) if owned_author else ())
-                    owned_books.append(
-                        OwnedBook(
-                            result.destination_path,
-                            owned_title,
-                            owned_author,
-                            result.destination_path.suffix.lower(),
-                            authors=owned_authors,
-                        )
-                    )
+                _record_group_success(candidate, result, summary, owned_books)
                 break
             summary.failed_packs += 1
 
@@ -479,6 +611,57 @@ def run_search(
     return summary
 
 
+def _valid_backlog_author(author: str, summary: RunSummary) -> bool:
+    if not any(ord(ch) < 32 or ord(ch) == 127 for ch in author):
+        return True
+    summary.failed_searches += 1
+    logger.warning("skipping library author with control characters: {!r}", author)
+    return False
+
+
+def _process_backlog_author(
+    library_path: Path,
+    index: LibraryIndex,
+    author: str,
+    *,
+    config: AppConfig,
+    irc: IrcGateway,
+    repository: PackRepository,
+    pacer: RequestPacer,
+    clock: Callable[[], float],
+    sleeper: Callable[[float], None],
+    downloader: Downloader | None,
+    metadata_reader: MetadataReader,
+    states: dict[tuple[str, str], ChannelSearchState],
+    summary: RunSummary,
+    owned_books: list[OwnedBook],
+) -> None:
+    summary.queries += 1
+    query = Query("author", author)
+    candidates = _collect_candidates(config, query, irc, pacer, states, clock, summary)
+    summary.candidates += len(candidates)
+    summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
+    groups = build_candidate_groups(query, candidates, owned_books)
+    fallback_folder = library_path / sanitize_filename(_display_component(author))
+    author_dir = index.author_folders.get(normalize_text(author), fallback_folder)
+    _execute_groups(
+        config,
+        groups,
+        irc,
+        repository,
+        pacer,
+        clock,
+        sleeper,
+        downloader,
+        metadata_reader,
+        author_dir,
+        "backlog",
+        author_dir,
+        summary,
+        owned_books,
+    )
+
+
 def run_backlog(
     config: AppConfig,
     library_paths: Sequence[Path],
@@ -503,33 +686,23 @@ def run_backlog(
         for library_path, index in indexes:
             owned_books = list(index.books)
             for author in index.authors:
-                if any(ord(ch) < 32 or ord(ch) == 127 for ch in author):
-                    summary.failed_searches += 1
-                    logger.warning("skipping library author with control characters: {!r}", author)
+                if not _valid_backlog_author(author, summary):
                     continue
-                summary.queries += 1
-                query = Query("author", author)
-                candidates = _collect_candidates(config, query, irc, pacer, states, clock, summary)
-                summary.candidates += len(candidates)
-                summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
-                groups = build_candidate_groups(query, candidates, owned_books)
-                fallback_folder = library_path / sanitize_filename(_display_component(author))
-                author_dir = index.author_folders.get(normalize_text(author), fallback_folder)
-                _execute_groups(
-                    config,
-                    groups,
-                    irc,
-                    repository,
-                    pacer,
-                    clock,
-                    sleeper,
-                    downloader,
-                    metadata_reader,
-                    author_dir,
-                    "backlog",
-                    author_dir,
-                    summary,
-                    owned_books,
+                _process_backlog_author(
+                    library_path,
+                    index,
+                    author,
+                    config=config,
+                    irc=irc,
+                    repository=repository,
+                    pacer=pacer,
+                    clock=clock,
+                    sleeper=sleeper,
+                    downloader=downloader,
+                    metadata_reader=metadata_reader,
+                    states=states,
+                    summary=summary,
+                    owned_books=owned_books,
                 )
         _record_channel_failures(config, irc, summary)
     finally:

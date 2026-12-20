@@ -128,8 +128,10 @@ database:
 ```
 
 - Relative paths (`search.output_dir`, `logging.path`, `database.path`) resolve against the
-  project root. `--config` selects an explicit file (missing explicit file is an error). When the
-  default `configs/bookarr.yaml` is absent, built-in defaults apply.
+  project root. The [config generation and IRC nickname design](2026-12-19-bookarr-config-nickname-design.md)
+  supersedes `--config` handling: an explicit relative `--config` resolves against the project root, and
+  a missing target (explicit or default `configs/bookarr.yaml`) is generated with built-in defaults on
+  the first valid command.
 - YAML partially overrides defaults (deep merge by key); lists such as `irc.channels` replace the
   default list wholesale.
 - CLI options override YAML values.

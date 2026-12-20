@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from irc.client import Event
 
-    from bookarr.config import IrcConfig, RetryConfig
+    from bookarr.config import IrcConfig, NetworkConfig, RetryConfig
     from bookarr.events import IrcEvent
 
 
@@ -129,6 +129,22 @@ def _connect_factory(server_address: tuple[str, int]) -> socket.socket:
     return sock
 
 
+def _source_nick(event: Event) -> str | None:
+    source = getattr(event, "source", None)
+    nick = getattr(source, "nick", None)
+    return nick if isinstance(nick, str) and nick else None
+
+
+def _validate_irc_target(target: str) -> None:
+    if not target or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in target):
+        raise IrcError(f"invalid IRC target {target!r}")
+
+
+def _validate_irc_text(text: str) -> None:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise IrcError("IRC message must not contain control characters")
+
+
 class _BookarrIrcClient(SimpleIRCClient):
     """SimpleIRCClient that forwards IRC events to a Bookarr handle."""
 
@@ -163,6 +179,7 @@ class _JaracoClientHandle:
 
     def __init__(self, network: str) -> None:
         self._network = network
+        self._nick = ""
         self._on_message: Callable[[str, str, str], None] | None = None
         self._on_kick: Callable[[str], None] | None = None
         self._on_disconnect: Callable[[], None] | None = None
@@ -189,6 +206,7 @@ class _JaracoClientHandle:
         """Connect to host:port and run the reactor once-loop in a daemon thread."""
         self._registered.clear()
         self._registration_failed = False
+        self._nick = nick
         try:
             self.client.connect(
                 host,
@@ -267,13 +285,19 @@ class _JaracoClientHandle:
             self._thread.join(timeout=1.0)
 
     def _dispatch_message(self, event: Event) -> None:
-        if self._on_message is not None and event.arguments:
-            self._on_message(event.source.nick, event.target, event.arguments[0])
+        if self._on_message is None or not event.arguments:
+            return
+        nick = _source_nick(event)
+        if nick:
+            self._on_message(nick, event.target, event.arguments[0])
 
     def _dispatch_ctcp(self, event: Event) -> None:
-        if self._on_message is not None and event.arguments and str(event.arguments[0]).upper() == "DCC":
+        if self._on_message is None or not event.arguments:
+            return
+        nick = _source_nick(event)
+        if nick and str(event.arguments[0]).upper() == "DCC":
             text = " ".join(str(part) for part in event.arguments)
-            self._on_message(event.source.nick, event.target, text)
+            self._on_message(nick, event.target, text)
 
     def _dispatch_kick(self, channel: str | None) -> None:
         if self._on_kick is not None and channel:
@@ -295,7 +319,13 @@ class _JaracoClientHandle:
         self._dispatch_kick(channel)
 
     def _on_registration_error(self, connection: object, event: Event) -> None:
-        logger.warning("{}: IRC registration failed ({})", self._network, getattr(event, "type", "unknown"))
+        reason = getattr(event, "type", "unknown")
+        logger.warning(
+            "{}: IRC registration rejected for nick {!r} ({})",
+            self._network,
+            self._nick or "unknown",
+            reason,
+        )
         self._dispatch_disconnect()
 
 
@@ -324,47 +354,71 @@ class IrcConnectionManager:
         self._closed = False
         self._lock = threading.RLock()
 
+    def _discard_connection(self, name: str) -> None:
+        with self._lock:
+            self._connected.discard(name)
+
+    def _close_and_forget(self, name: str, handle: ClientHandle) -> None:
+        handle.close()
+        self._handles.pop(name, None)
+
+    def _registration_confirmed(self, name: str, handle: ClientHandle) -> bool:
+        wait_registered = getattr(handle, "wait_registered", None)
+        if not callable(wait_registered):
+            return True
+        if wait_registered():
+            return True
+        self._discard_connection(name)
+        logger.warning(
+            "IRC network {} registration failed or timed out for nick {!r}",
+            name,
+            self._irc.nick,
+        )
+        self._close_and_forget(name, handle)
+        return False
+
+    def _connect_network(self, name: str, network: NetworkConfig) -> ClientHandle | None:
+        handle = self._handles.get(name)
+        if handle is None:
+            logger.warning("IRC network {} unavailable: no client handle", name)
+            return None
+        handle.set_handlers(partial(self.handle_privmsg, name), partial(self.handle_kick, name))
+        handle.set_disconnect_handler(partial(self._handle_disconnect, name))
+        with self._lock:
+            self._connected.add(name)
+        try:
+            handle.connect(network.host, network.port, self._irc.nick, self._irc.realname)
+        except Exception as exc:
+            self._discard_connection(name)
+            logger.warning("IRC network {} unavailable: {}", name, exc)
+            return None
+        if not self._registration_confirmed(name, handle):
+            return None
+        with self._lock:
+            still_connected = name in self._connected
+        if not still_connected:
+            self._close_and_forget(name, handle)
+            return None
+        return handle
+
+    def _join_network_channels(self, name: str, handle: ClientHandle) -> None:
+        for channel in self._irc.channels:
+            if channel.network != name:
+                continue
+            try:
+                handle.join(channel.name)
+            except Exception as exc:
+                logger.warning("IRC join {} on {} failed: {}", channel.name, name, exc)
+                self.handle_kick(name, channel.name)
+
     def connect_all(self) -> None:
         """Connect every network that has configured channels and join its channels."""
         for name, network in self._irc.networks.items():
             if not any(channel.network == name for channel in self._irc.channels):
                 continue
-            handle = self._handles.get(name)
-            if handle is None:
-                logger.warning("IRC network {} unavailable: no client handle", name)
-                continue
-            handle.set_handlers(partial(self.handle_privmsg, name), partial(self.handle_kick, name))
-            handle.set_disconnect_handler(partial(self._handle_disconnect, name))
-            with self._lock:
-                self._connected.add(name)
-            try:
-                handle.connect(network.host, network.port, self._irc.nick, self._irc.realname)
-            except Exception as exc:
-                with self._lock:
-                    self._connected.discard(name)
-                logger.warning("IRC network {} unavailable: {}", name, exc)
-                continue
-            wait_registered = getattr(handle, "wait_registered", None)
-            if callable(wait_registered) and not wait_registered():
-                with self._lock:
-                    self._connected.discard(name)
-                logger.warning("IRC network {} registration failed or timed out", name)
-                handle.close()
-                self._handles.pop(name, None)
-                continue
-            with self._lock:
-                still_connected = name in self._connected
-            if not still_connected:
-                handle.close()
-                self._handles.pop(name, None)
-                continue
-            for channel in self._irc.channels:
-                if channel.network == name:
-                    try:
-                        handle.join(channel.name)
-                    except Exception as exc:
-                        logger.warning("IRC join {} on {} failed: {}", channel.name, name, exc)
-                        self.handle_kick(name, channel.name)
+            handle = self._connect_network(name, network)
+            if handle is not None:
+                self._join_network_channels(name, handle)
 
     def available_channels(self) -> list[tuple[str, str]]:
         """Return configured channels on connected networks that are usable right now."""
@@ -389,17 +443,15 @@ class IrcConnectionManager:
             self._connected.discard(network)
         logger.warning("IRC network {} disconnected", network)
 
-    def send_message(self, network: str, target: str, text: str) -> None:
-        """Send text to target on a connected network or raise IrcError."""
+    def _require_connected_handle(self, network: str) -> ClientHandle:
         handle = self._handles.get(network)
         with self._lock:
             connected = network in self._connected
         if handle is None or not connected:
             raise IrcError(f"IRC network {network!r} is not available")
-        if not target or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in target):
-            raise IrcError(f"invalid IRC target {target!r}")
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
-            raise IrcError("IRC message must not contain control characters")
+        return handle
+
+    def _send_privmsg(self, network: str, handle: ClientHandle, target: str, text: str) -> None:
         try:
             handle.privmsg(target, text)
         except ValueError as exc:
@@ -407,6 +459,13 @@ class IrcConnectionManager:
         except Exception as exc:
             self._handle_disconnect(network)
             raise IrcError(f"IRC send on {network} failed: {exc}") from exc
+
+    def send_message(self, network: str, target: str, text: str) -> None:
+        """Send text to target on a connected network or raise IrcError."""
+        handle = self._require_connected_handle(network)
+        _validate_irc_target(target)
+        _validate_irc_text(text)
+        self._send_privmsg(network, handle, target, text)
         with self._lock:
             still_connected = network in self._connected
         if not still_connected:
@@ -449,18 +508,23 @@ class IrcConnectionManager:
         if self._handles.get(network) is not None:
             self._timer_factory(decision.delay_seconds, lambda: self._rejoin(network, channel, token))
 
+    def _rejoin_target(self, key: tuple[str, str], network: str, token: int) -> ClientHandle | None:
+        with self._lock:
+            if self._closed:
+                return None
+            if key in self._abandoned:
+                return None
+            if key not in self._pending_rejoin:
+                return None
+            if network not in self._connected:
+                return None
+            if self._rejoin_tokens.get(key) != token:
+                return None
+            return self._handles.get(network)
+
     def _rejoin(self, network: str, channel: str, token: int) -> None:
         key = (network, channel.casefold())
-        with self._lock:
-            if (
-                self._closed
-                or key in self._abandoned
-                or key not in self._pending_rejoin
-                or network not in self._connected
-                or self._rejoin_tokens.get(key) != token
-            ):
-                return
-            handle = self._handles.get(network)
+        handle = self._rejoin_target(key, network, token)
         if handle is None:
             return
         try:

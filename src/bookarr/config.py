@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import math
 import re
@@ -169,6 +170,76 @@ class ConfigOverrides:
     join_retries: int | None = None
     servers: str | None = None
     channels: str | None = None
+    nick: str | None = None
+
+
+def resolve_config_path(config_path: str | None, *, project_root: Path) -> Path:
+    """Resolve the default or explicit configuration path against project_root."""
+    root = Path(project_root)
+    if config_path is None:
+        return root / "configs" / "bookarr.yaml"
+    if not config_path.strip():
+        raise ConfigError("configuration path must not be empty")
+    reject_controls(config_path, "configuration path")
+    try:
+        path = Path(config_path).expanduser()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError(f"cannot resolve configuration file {config_path}: {exc}") from exc
+    return path if path.is_absolute() else root / path
+
+
+def _path_exists(path: Path, name: str) -> bool:
+    try:
+        return path.exists()
+    except OSError as exc:
+        raise ConfigError(f"cannot inspect {name} {path}: {exc}") from exc
+
+
+def _path_is_file(path: Path, name: str) -> bool:
+    try:
+        return path.is_file()
+    except OSError as exc:
+        raise ConfigError(f"cannot inspect {name} {path}: {exc}") from exc
+
+
+def _default_config_text() -> str:
+    text = yaml.safe_dump(_DEFAULTS, sort_keys=False, default_flow_style=False)
+    if not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
+def _write_new_config(target: Path, text: str) -> bool:
+    created = False
+    try:
+        with target.open("x", encoding="utf-8") as handle:
+            created = True
+            handle.write(text)
+    except FileExistsError as exc:
+        if _path_is_file(target, "configuration path"):
+            return False
+        raise ConfigError(f"configuration path is not a regular file: {target}") from exc
+    except OSError as exc:
+        if created:
+            with contextlib.suppress(OSError):
+                target.unlink(missing_ok=True)
+        raise ConfigError(f"cannot write configuration file {target}: {exc}") from exc
+    return True
+
+
+def ensure_default_config(path: Path) -> bool:
+    """Write built-in defaults to path when it is absent; return True if written."""
+    target = Path(path)
+    if _path_exists(target, "configuration path"):
+        if not _path_is_file(target, "configuration path"):
+            raise ConfigError(f"configuration path is not a regular file: {target}")
+        return False
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = _default_config_text()
+    except OSError as exc:
+        raise ConfigError(f"cannot prepare configuration file {target}: {exc}") from exc
+    return _write_new_config(target, text)
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:
@@ -242,15 +313,27 @@ _NICK_FIRST_SPECIAL = frozenset("[]\\`_^{}|")
 _NICK_SPECIAL = _NICK_FIRST_SPECIAL | {"-"}
 
 
+def _valid_first_nick_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalpha() or ch in _NICK_FIRST_SPECIAL)
+
+
+def _valid_rest_nick_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch in _NICK_SPECIAL)
+
+
+def _invalid_nick_error(name: str) -> ConfigError:
+    return ConfigError(f"{name} must be a valid IRC nickname (max 30 chars, starts with a letter or special character)")
+
+
 def validate_nick(value: str, name: str) -> str:
     if not value:
         return value
-    first_valid = value[0].isascii() and (value[0].isalpha() or value[0] in _NICK_FIRST_SPECIAL)
-    rest_valid = all(ch.isascii() and (ch.isalnum() or ch in _NICK_SPECIAL) for ch in value[1:])
-    if len(value) > 30 or not first_valid or not rest_valid:
-        raise ConfigError(
-            f"{name} must be a valid IRC nickname (max 30 chars, starts with a letter or special character)"
-        )
+    if len(value) > 30:
+        raise _invalid_nick_error(name)
+    if not _valid_first_nick_char(value[0]):
+        raise _invalid_nick_error(name)
+    if not all(_valid_rest_nick_char(ch) for ch in value[1:]):
+        raise _invalid_nick_error(name)
     return value
 
 
@@ -354,58 +437,84 @@ def _validate_result_pattern(pattern: str, name: str) -> None:
         raise ConfigError(f"{name} defines unsupported named group(s): {', '.join(sorted(unsupported))}")
 
 
+def _parse_network_label(label: object) -> str:
+    if not isinstance(label, str) or not label.strip():
+        raise ConfigError("irc.networks labels must be non-empty strings")
+    if any(ch.isspace() or ch == "," or ord(ch) < 32 or ord(ch) == 127 for ch in label):
+        raise ConfigError(f"irc.networks label {label!r} contains unsafe characters")
+    return label
+
+
+def _parse_network_entry(label: str, entry: Any) -> NetworkConfig:
+    name = f"irc.networks.{label}"
+    entry_map = _as_mapping(entry, name)
+    _check_keys(entry_map, {"host", "port"}, name)
+    if "host" not in entry_map:
+        raise ConfigError(f"{name}.host is required")
+    host = _as_str(entry_map["host"], f"{name}.host")
+    if any(ch.isspace() for ch in host):
+        raise ConfigError(f"{name}.host must not contain whitespace")
+    port = _validate_port(entry_map.get("port", _DEFAULT_PORT), f"{name}.port")
+    return NetworkConfig(host=host, port=port)
+
+
 def _parse_networks(value: Any) -> dict[str, NetworkConfig]:
     raw = _as_mapping(value, "irc.networks")
     networks: dict[str, NetworkConfig] = {}
-    for label, entry in raw.items():
-        if not isinstance(label, str) or not label.strip():
-            raise ConfigError("irc.networks labels must be non-empty strings")
-        if any(ch.isspace() or ch == "," or ord(ch) < 32 or ord(ch) == 127 for ch in label):
-            raise ConfigError(f"irc.networks label {label!r} contains unsafe characters")
-        name = f"irc.networks.{label}"
-        entry_map = _as_mapping(entry, name)
-        _check_keys(entry_map, {"host", "port"}, name)
-        if "host" not in entry_map:
-            raise ConfigError(f"{name}.host is required")
-        host = _as_str(entry_map["host"], f"{name}.host")
-        if any(ch.isspace() for ch in host):
-            raise ConfigError(f"{name}.host must not contain whitespace")
-        port = _validate_port(entry_map.get("port", _DEFAULT_PORT), f"{name}.port")
-        networks[label] = NetworkConfig(host=host, port=port)
+    for raw_label, entry in raw.items():
+        label = _parse_network_label(raw_label)
+        networks[label] = _parse_network_entry(label, entry)
     if not networks:
         raise ConfigError("irc.networks must define at least one network")
     return networks
+
+
+def _required_channel_field(entry: Mapping[str, Any], key: str, name: str) -> str:
+    if key not in entry:
+        raise ConfigError(f"{name}.{key} is required")
+    return _as_str(entry[key], f"{name}.{key}")
+
+
+def _ensure_channel_unique(network: str, channel_name: str, name: str, seen: set[tuple[str, str]]) -> None:
+    channel_key = (network, channel_name.casefold())
+    if channel_key in seen:
+        raise ConfigError(f"{name}.name duplicates channel {channel_name!r} on network {network!r}")
+    seen.add(channel_key)
+
+
+def _parse_search_command(entry: Mapping[str, Any], name: str) -> str:
+    search_command = _as_text(entry.get("search_command", _DEFAULT_SEARCH_COMMAND), f"{name}.search_command")
+    return "" if not search_command.strip() else search_command
+
+
+def _parse_channel_entry(
+    index: int,
+    item: Any,
+    networks: Mapping[str, NetworkConfig],
+    allowed: set[str],
+    seen: set[tuple[str, str]],
+) -> ChannelConfig:
+    name = f"irc.channels[{index}]"
+    entry = _as_mapping(item, name)
+    _check_keys(entry, allowed, name)
+    channel_name = _validate_channel_name(_required_channel_field(entry, "name", name), f"{name}.name")
+    network = _required_channel_field(entry, "network", name)
+    if network not in networks:
+        raise ConfigError(f"{name}.network references unknown network {network!r}")
+    _ensure_channel_unique(network, channel_name, name, seen)
+    search_command = _parse_search_command(entry, name)
+    search_bot = validate_nick(_as_text(entry.get("search_bot", ""), f"{name}.search_bot"), f"{name}.search_bot")
+    result_pattern = _as_text(entry.get("result_pattern", ""), f"{name}.result_pattern")
+    _validate_result_pattern(result_pattern, f"{name}.result_pattern")
+    return ChannelConfig(channel_name, network, search_command, search_bot, result_pattern)
 
 
 def _parse_channels_data(value: Any, networks: Mapping[str, NetworkConfig]) -> tuple[ChannelConfig, ...]:
     if not isinstance(value, list):
         raise ConfigError("irc.channels must be a list")
     allowed = {"name", "network", "search_command", "search_bot", "result_pattern"}
-    channels: list[ChannelConfig] = []
     seen: set[tuple[str, str]] = set()
-    for index, item in enumerate(value):
-        name = f"irc.channels[{index}]"
-        entry = _as_mapping(item, name)
-        _check_keys(entry, allowed, name)
-        if "name" not in entry:
-            raise ConfigError(f"{name}.name is required")
-        if "network" not in entry:
-            raise ConfigError(f"{name}.network is required")
-        channel_name = _validate_channel_name(_as_str(entry["name"], f"{name}.name"), f"{name}.name")
-        network = _as_str(entry["network"], f"{name}.network")
-        if network not in networks:
-            raise ConfigError(f"{name}.network references unknown network {network!r}")
-        channel_key = (network, channel_name.casefold())
-        if channel_key in seen:
-            raise ConfigError(f"{name}.name duplicates channel {channel_name!r} on network {network!r}")
-        seen.add(channel_key)
-        search_command = _as_text(entry.get("search_command", _DEFAULT_SEARCH_COMMAND), f"{name}.search_command")
-        if not search_command.strip():
-            search_command = ""
-        search_bot = validate_nick(_as_text(entry.get("search_bot", ""), f"{name}.search_bot"), f"{name}.search_bot")
-        result_pattern = _as_text(entry.get("result_pattern", ""), f"{name}.result_pattern")
-        _validate_result_pattern(result_pattern, f"{name}.result_pattern")
-        channels.append(ChannelConfig(channel_name, network, search_command, search_bot, result_pattern))
+    channels = [_parse_channel_entry(index, item, networks, allowed, seen) for index, item in enumerate(value)]
     if not channels:
         raise ConfigError("irc.channels must define at least one channel")
     return tuple(channels)
@@ -622,8 +731,11 @@ def _override_irc(cfg: AppConfig, overrides: ConfigOverrides) -> IrcConfig:
         for channel in channels:
             if channel.network not in networks:
                 raise ConfigError(f"channel {channel.name!r} references unknown network {channel.network!r}")
+    nick = cfg.irc.nick
+    if overrides.nick is not None:
+        nick = validate_nick(_as_str(overrides.nick, "irc.nick"), "irc.nick")
     return IrcConfig(
-        nick=cfg.irc.nick,
+        nick=nick,
         realname=cfg.irc.realname,
         networks=networks,
         channels=channels,
@@ -686,11 +798,8 @@ def load_config(
 ) -> AppConfig:
     """Load configuration from YAML, built-in defaults and CLI overrides."""
     root = Path(project_root)
-    if config_path is not None:
-        data = _load_yaml(Path(config_path))
-    else:
-        default_path = root / "configs" / "bookarr.yaml"
-        data = _load_yaml(default_path) if default_path.exists() else {}
+    target = resolve_config_path(config_path, project_root=root)
+    data = _load_yaml(target) if _path_exists(target, "configuration path") else {}
     merged = _deep_merge(_DEFAULTS, data)
     cfg = _parse_config(merged, root)
     if overrides is not None:

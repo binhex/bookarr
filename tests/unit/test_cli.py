@@ -1,12 +1,21 @@
 import click
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from bookarr.cli import BookarrGroup, cli
+from bookarr.config import ConfigError
 from bookarr.runner import RunSummary
-from bookarr.utils import get_project_root
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def isolated_project_root(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setattr("bookarr.cli.get_project_root", lambda: root)
+    return root
 
 
 def base_opts(tmp_path):
@@ -20,7 +29,9 @@ def test_help_and_input_errors(tmp_path):
     assert result.exit_code == 1 and "author" in result.output.lower()
     result = runner.invoke(cli, base_opts(tmp_path) + ["search", "--author", "a,,b"])
     assert result.exit_code == 1
-    result = runner.invoke(cli, ["--config", str(tmp_path / "nope.yaml"), "search", "--title", "T"])
+    bad_config = tmp_path / "bad.yaml"
+    bad_config.write_text("wait: [\n", encoding="utf-8")
+    result = runner.invoke(cli, ["--config", str(bad_config), "search", "--title", "T"])
     assert result.exit_code == 1
     result = runner.invoke(cli, base_opts(tmp_path) + ["backlog", "--library", str(tmp_path / "missing")])
     assert result.exit_code == 1
@@ -129,7 +140,7 @@ def test_scheduled_backlog_job_runs_and_handles_errors(tmp_path, monkeypatch):
     assert outcomes == []
 
 
-def test_relative_output_dir_resolves_against_project_root(tmp_path, monkeypatch):
+def test_relative_output_dir_resolves_against_project_root(tmp_path, monkeypatch, isolated_project_root):
     captured = {}
 
     def fake_run_search(config, queries, *, irc, repository):
@@ -140,7 +151,7 @@ def test_relative_output_dir_resolves_against_project_root(tmp_path, monkeypatch
     monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(cli, base_opts(tmp_path) + ["search", "--title", "T", "--output-dir", "relbooks"])
     assert result.exit_code == 0
-    assert captured["output_dir"] == (get_project_root() / "relbooks").resolve()
+    assert captured["output_dir"] == (isolated_project_root / "relbooks").resolve()
 
 
 def test_control_chars_in_cli_query_exit_1(tmp_path, monkeypatch):
@@ -307,3 +318,235 @@ def test_cli_reports_directory_log_and_database_paths_cleanly(tmp_path):
     assert db_dir_case.exit_code == 1
     assert "Traceback" not in db_dir_case.output
     assert isinstance(db_dir_case.exception, SystemExit)
+
+
+def test_cli_long_paths_exit_1_cleanly(tmp_path, monkeypatch):
+    called = []
+
+    def fake_run_search(*args, **kwargs):
+        called.append(True)
+        return RunSummary()
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    long_name = "a" * 300
+    cases = [
+        ["--config", long_name, *base_opts(tmp_path), "search", "--title", "T"],
+        [*base_opts(tmp_path), "search", "--title", "T", "--output-dir", long_name],
+        [*base_opts(tmp_path), "backlog", "--library", long_name],
+    ]
+    runner = CliRunner()
+    for args in cases:
+        result = runner.invoke(cli, args)
+        assert result.exit_code == 1, (args, result.output)
+        assert "Traceback" not in result.output, args
+        assert isinstance(result.exception, SystemExit), args
+    assert called == []
+
+
+def test_nick_cli_option_precedence_and_invalid_values(tmp_path, monkeypatch, isolated_project_root):
+    calls = []
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        calls.append(True)
+        captured["nick"] = config.irc.nick
+        return RunSummary(queries=1)
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("irc:\n  nick: from-yaml\n", encoding="utf-8")
+    opts = ["--config", str(config_file), *base_opts(tmp_path)]
+    runner = CliRunner()
+
+    overridden = runner.invoke(cli, [*opts, "--nick", "alice", "search", "--title", "T"])
+    assert overridden.exit_code == 0 and captured["nick"] == "alice"
+
+    from_yaml = runner.invoke(cli, [*opts, "search", "--title", "T"])
+    assert from_yaml.exit_code == 0 and captured["nick"] == "from-yaml"
+
+    default_missing = tmp_path / "missing.yaml"
+    default_run = runner.invoke(cli, ["--config", str(default_missing), *base_opts(tmp_path), "search", "--title", "T"])
+    assert default_run.exit_code == 0 and captured["nick"] == "bookarr"
+    assert default_missing.is_file()
+    assert yaml.safe_load(default_missing.read_text(encoding="utf-8"))["irc"]["nick"] == "bookarr"
+
+    calls.clear()
+    for bad in ("", "   ", "bad/name", "a" * 31, "-leading", "bad\nnick", "b\u00f6okarr"):
+        result = runner.invoke(cli, [*base_opts(tmp_path), "--nick", bad, "search", "--title", "T"])
+        assert result.exit_code == 1
+        assert "Traceback" not in result.output
+        assert isinstance(result.exception, SystemExit)
+    assert calls == []
+    assert not (isolated_project_root / "configs" / "bookarr.yaml").exists()
+    assert "--nick" in runner.invoke(cli, ["--help"]).output
+
+
+def test_valid_search_generates_default_config_before_runner(tmp_path, monkeypatch, isolated_project_root):
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        captured["exists"] = (isolated_project_root / "configs" / "bookarr.yaml").is_file()
+        captured["nick"] = config.irc.nick
+        return RunSummary(queries=1)
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    result = CliRunner().invoke(cli, base_opts(tmp_path) + ["search", "--title", "T"])
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    assert result.exit_code == 0
+    assert captured == {"exists": True, "nick": "bookarr"}
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["irc"]["nick"] == "bookarr"
+    assert "Generated default configuration" in result.output and str(target) in result.output
+
+
+def test_search_with_nick_generates_default_bookarr(tmp_path, monkeypatch, isolated_project_root):
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        captured["nick"] = config.irc.nick
+        return RunSummary(queries=1)
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    result = CliRunner().invoke(cli, base_opts(tmp_path) + ["--nick", "alice", "search", "--title", "T"])
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    assert result.exit_code == 0 and captured["nick"] == "alice"
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["irc"]["nick"] == "bookarr"
+
+
+def test_explicit_relative_config_generates_at_project_root_from_other_cwd(
+    tmp_path, monkeypatch, isolated_project_root
+):
+    target = isolated_project_root / "nested" / "custom.yaml"
+    captured = {}
+
+    def fake_run_search(*args, **kwargs):
+        captured["exists_at_run"] = target.is_file()
+        return RunSummary()
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    result = CliRunner().invoke(cli, ["--config", "nested/custom.yaml", *base_opts(tmp_path), "search", "--title", "T"])
+    assert result.exit_code == 0
+    assert captured["exists_at_run"] is True
+    assert target.is_file()
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["irc"]["nick"] == "bookarr"
+    assert not (other / "nested" / "custom.yaml").exists()
+
+
+def test_explicit_absolute_config_generated_before_runner(tmp_path, monkeypatch, isolated_project_root):
+    target = tmp_path / "custom-config.yaml"
+    captured = {}
+
+    def fake_run_search(*args, **kwargs):
+        captured["exists_at_run"] = target.is_file()
+        return RunSummary()
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    result = CliRunner().invoke(cli, ["--config", str(target), *base_opts(tmp_path), "search", "--title", "T"])
+    assert result.exit_code == 0 and captured["exists_at_run"] is True
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["irc"]["nick"] == "bookarr"
+
+
+def test_existing_config_preserved_on_valid_run(tmp_path, monkeypatch, isolated_project_root):
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    target.parent.mkdir(parents=True)
+    target.write_text("wait:\n  search_seconds: 4\n", encoding="utf-8")
+    before = target.read_bytes()
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        captured["search_seconds"] = config.wait.search_seconds
+        return RunSummary(queries=1)
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    result = CliRunner().invoke(cli, base_opts(tmp_path) + ["search", "--title", "T"])
+    assert result.exit_code == 0 and captured["search_seconds"] == 4.0
+    assert target.read_bytes() == before
+
+
+def test_invalid_and_help_invocations_do_not_generate_config(tmp_path, monkeypatch, isolated_project_root):
+    called = []
+
+    def fake_run_search(*args, **kwargs):
+        called.append("search")
+        return RunSummary()
+
+    def fake_run_backlog(*args, **kwargs):
+        called.append("backlog")
+        return RunSummary()
+
+    def fake_run_scheduled(*args, **kwargs):
+        called.append("scheduled")
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    monkeypatch.setattr("bookarr.cli.run_backlog", fake_run_backlog)
+    monkeypatch.setattr("bookarr.cli.run_scheduled_backlog", fake_run_scheduled)
+    library = tmp_path / "lib"
+    library.mkdir()
+    cases = [
+        (["--help"], 0),
+        (["--version"], 0),
+        (base_opts(tmp_path) + ["search"], 1),
+        (base_opts(tmp_path) + ["search", "--title", "T", "--output-dir", " "], 1),
+        (base_opts(tmp_path) + ["backlog", "--library", str(tmp_path / "missing")], 1),
+        (base_opts(tmp_path) + ["backlog", "--library", str(library), "--schedule", "bad cron"], 1),
+        (base_opts(tmp_path) + ["--search-wait", "0", "search", "--title", "T"], 1),
+    ]
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    for args, expected in cases:
+        result = CliRunner().invoke(cli, args)
+        assert result.exit_code == expected, (args, result.output)
+        assert not target.exists(), args
+    assert called == []
+
+
+def test_generation_failure_exits_1_before_runner(tmp_path, monkeypatch, isolated_project_root):
+    called = []
+
+    def fake_run_search(*args, **kwargs):
+        called.append(True)
+        return RunSummary()
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+
+    def fail_generation(path):
+        raise ConfigError("cannot write configuration file")
+
+    monkeypatch.setattr("bookarr.cli.ensure_default_config", fail_generation)
+    result = CliRunner().invoke(cli, base_opts(tmp_path) + ["search", "--title", "T"])
+    assert result.exit_code == 1
+    assert "cannot write configuration file" in result.output
+    assert "Traceback" not in result.output
+    assert isinstance(result.exception, SystemExit)
+    assert called == []
+
+
+def test_valid_backlog_and_schedule_generate_config_after_validation(tmp_path, monkeypatch, isolated_project_root):
+    calls: list[object] = []
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+
+    def fake_run_backlog(*args, **kwargs):
+        calls.append(("backlog", target.is_file()))
+        return RunSummary()
+
+    def fake_run_scheduled(cron, job):
+        calls.append(("schedule", cron, callable(job), target.is_file()))
+
+    monkeypatch.setattr("bookarr.cli.run_backlog", fake_run_backlog)
+    monkeypatch.setattr("bookarr.cli.run_scheduled_backlog", fake_run_scheduled)
+    library = tmp_path / "lib"
+    library.mkdir()
+    runner = CliRunner()
+    first = runner.invoke(cli, base_opts(tmp_path) + ["backlog", "--library", str(library)])
+    assert first.exit_code == 0 and calls == [("backlog", True)]
+    target.unlink()
+    second = runner.invoke(cli, base_opts(tmp_path) + ["backlog", "--library", str(library), "--schedule", "0 4 * * *"])
+    assert second.exit_code == 0
+    assert calls[-1] == ("schedule", "0 4 * * *", True, True)
+
+
+def test_unavailable_network_failure_exits_2(tmp_path, monkeypatch, isolated_project_root):
+    monkeypatch.setattr("bookarr.cli.run_search", lambda *a, **k: RunSummary(unavailable_networks=1))
+    result = CliRunner().invoke(cli, base_opts(tmp_path) + ["search", "--title", "T"])
+    assert result.exit_code == 2

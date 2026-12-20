@@ -11,7 +11,16 @@ import click
 from loguru import logger
 from sqlalchemy.exc import SQLAlchemyError
 
-from bookarr.config import ConfigError, ConfigOverrides, load_config, parse_csv_list, reject_controls, validate_cron
+from bookarr.config import (
+    ConfigError,
+    ConfigOverrides,
+    ensure_default_config,
+    load_config,
+    parse_csv_list,
+    reject_controls,
+    resolve_config_path,
+    validate_cron,
+)
 from bookarr.db import PackRepository
 from bookarr.irc_client import IrcConnectionManager
 from bookarr.logger import create_logger
@@ -41,9 +50,11 @@ _LOG_FORMAT = "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</l
 
 @dataclass
 class CliContext:
-    """Shared Click context carrying the loaded configuration."""
+    """Shared Click context carrying the loaded configuration and config path."""
 
     config: AppConfig
+    config_path: str | None
+    project_root: Path
 
 
 def _log_summary(run_name: str, summary: RunSummary) -> None:
@@ -69,6 +80,27 @@ def _fail(message: str) -> NoReturn:
     raise click.exceptions.Exit(1)
 
 
+def _handle_usage_error(exc: click.UsageError, standalone_mode: bool) -> NoReturn:
+    if not standalone_mode:
+        raise exc
+    exc.show()
+    raise SystemExit(1) from exc
+
+
+def _handle_click_exception(exc: click.ClickException, standalone_mode: bool) -> NoReturn:
+    if not standalone_mode:
+        raise exc
+    exc.show()
+    raise SystemExit(exc.exit_code) from exc
+
+
+def _handle_abort(exc: click.Abort, standalone_mode: bool) -> NoReturn:
+    if not standalone_mode:
+        raise exc
+    click.echo("Aborted!", err=True)
+    raise SystemExit(1) from exc
+
+
 class BookarrGroup(click.Group):
     """Click group that reports usage errors with Bookarr's exit code 1."""
 
@@ -90,20 +122,11 @@ class BookarrGroup(click.Group):
                 **extra,
             )
         except click.UsageError as exc:
-            if not standalone_mode:
-                raise
-            exc.show()
-            raise SystemExit(1) from exc
+            _handle_usage_error(exc, standalone_mode)
         except click.ClickException as exc:
-            if not standalone_mode:
-                raise
-            exc.show()
-            raise SystemExit(exc.exit_code) from exc
+            _handle_click_exception(exc, standalone_mode)
         except click.Abort as exc:
-            if not standalone_mode:
-                raise
-            click.echo("Aborted!", err=True)
-            raise SystemExit(1) from exc
+            _handle_abort(exc, standalone_mode)
         if standalone_mode:
             raise SystemExit(exit_code or 0)
         return exit_code or 0
@@ -139,6 +162,7 @@ class BookarrGroup(click.Group):
 @click.option("--join-retries", type=int, default=None, help="Number of retries when rejoining a channel.")
 @click.option("--servers", default=None, help="Comma-separated network specifications (label=host:port).")
 @click.option("--channels", default=None, help="Comma-separated channel specifications (channel@network).")
+@click.option("--nick", default=None, help="IRC nickname (overrides irc.nick; default bookarr).")
 @click.pass_context
 def cli(
     ctx: click.Context,
@@ -152,6 +176,7 @@ def cli(
     join_retries: int | None,
     servers: str | None,
     channels: str | None,
+    nick: str | None,
 ) -> None:
     """Search and download e-books over IRC (XDCC) and maintain e-book libraries."""
     overrides = ConfigOverrides(
@@ -164,11 +189,13 @@ def cli(
         join_retries=join_retries,
         servers=servers,
         channels=channels,
+        nick=nick,
     )
+    root = get_project_root()
     try:
         config = load_config(
             config_path,
-            project_root=get_project_root(),
+            project_root=root,
             overrides=overrides,
         )
     except ConfigError as exc:
@@ -179,7 +206,7 @@ def cli(
         create_logger(_LOG_FORMAT, config.logging.level, str(config.logging.path))
     except (OSError, ValueError) as exc:
         _fail(f"cannot initialise logging: {exc}")
-    ctx.obj = CliContext(config=config)
+    ctx.obj = CliContext(config=config, config_path=config_path, project_root=root)
 
 
 def _parse_queries(author: str, title: str) -> list[Query]:
@@ -201,14 +228,28 @@ def _search_config(ctx: CliContext, output_dir: str | None) -> AppConfig:
     try:
         reject_controls(output_dir, "output directory")
         path = Path(output_dir).expanduser()
-        resolved = path.resolve() if path.is_absolute() else (get_project_root() / path).resolve()
+        resolved = path.resolve() if path.is_absolute() else (ctx.project_root / path).resolve()
     except ConfigError as exc:
         _fail(str(exc))
     except (OSError, RuntimeError, ValueError) as exc:
         _fail(f"invalid output directory: {exc}")
-    if resolved.exists() and not resolved.is_dir():
-        _fail(f"output directory is not a directory: {resolved}")
+    try:
+        if resolved.exists() and not resolved.is_dir():
+            _fail(f"output directory is not a directory: {resolved}")
+    except OSError as exc:
+        _fail(f"invalid output directory: {exc}")
     return replace(ctx.config, search=replace(ctx.config.search, output_dir=resolved))
+
+
+def _ensure_config_file(ctx: CliContext) -> None:
+    """Generate the default config file if the target path is missing."""
+    try:
+        target = resolve_config_path(ctx.config_path, project_root=ctx.project_root)
+        written = ensure_default_config(target)
+    except ConfigError as exc:
+        _fail(str(exc))
+    if written:
+        logger.info("Generated default configuration at {}", target)
 
 
 @cli.command()
@@ -224,6 +265,7 @@ def search(ctx: CliContext, author: str, title: str, output_dir: str | None) -> 
     """Search IRC channels for books and download matching packs."""
     queries = _parse_queries(author, title)
     config = _search_config(ctx, output_dir)
+    _ensure_config_file(ctx)
     repository = PackRepository(config.database.path)
     try:
         summary = run_search(
@@ -254,7 +296,11 @@ def _parse_library_paths(library: str) -> list[Path]:
             _fail(f"invalid library path {entry!r}: {exc}")
         library_paths.append(path)
     for path in library_paths:
-        if not path.exists() or not path.is_dir():
+        try:
+            valid = path.exists() and path.is_dir()
+        except OSError as exc:
+            _fail(f"invalid library path {path}: {exc}")
+        if not valid:
             _fail(f"library path does not exist or is not a directory: {path}")
     return library_paths
 
@@ -301,6 +347,8 @@ def backlog(ctx: CliContext, library: str, schedule: str | None) -> None:
     config = ctx.config
     if schedule is not None:
         _validate_schedule(schedule)
+    _ensure_config_file(ctx)
+    if schedule is not None:
         run_scheduled_backlog(schedule, _backlog_job(config, library_paths))
         return
     try:

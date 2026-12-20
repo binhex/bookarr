@@ -1,14 +1,19 @@
+from pathlib import Path
+
 import pytest
+import yaml
 
 from bookarr.config import (
     ChannelConfig,
     ConfigError,
     ConfigOverrides,
     NetworkConfig,
+    ensure_default_config,
     load_config,
     parse_channels,
     parse_csv_list,
     parse_servers,
+    resolve_config_path,
     validate_cron,
 )
 
@@ -68,9 +73,7 @@ def test_cli_overrides_beat_yaml(tmp_path):
     assert [c.network for c in cfg.irc.channels] == ["default", "default"]
 
 
-def test_explicit_missing_config_and_invalid_values_raise(tmp_path):
-    with pytest.raises(ConfigError):
-        load_config(str(tmp_path / "missing.yaml"), project_root=tmp_path)
+def test_invalid_wait_and_unknown_channel_network_raise(tmp_path):
     bad = tmp_path / "bad.yaml"
     bad.write_text("wait:\n  search_seconds: 0\n", encoding="utf-8")
     with pytest.raises(ConfigError):
@@ -345,3 +348,182 @@ def test_unresolvable_tilde_paths_raise_config_error(tmp_path):
         path.write_text(f'{section} "~definitely_no_such_user_9f3c/x"\n', encoding="utf-8")
         with pytest.raises(ConfigError):
             load_config(str(path), project_root=tmp_path)
+
+
+def test_resolve_config_path_defaults_and_relative_paths(tmp_path):
+    root = tmp_path / "project"
+    assert resolve_config_path(None, project_root=root) == root / "configs" / "bookarr.yaml"
+    assert resolve_config_path("custom/bookarr.yaml", project_root=root) == root / "custom" / "bookarr.yaml"
+    absolute = tmp_path / "absolute.yaml"
+    assert resolve_config_path(str(absolute), project_root=root) == absolute
+
+
+def test_resolve_config_path_expands_tilde_and_rejects_invalid(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert resolve_config_path("~/bookarr.yaml", project_root=root) == tmp_path / "bookarr.yaml"
+    for bad in ("", "   ", "bad\x00name.yaml", "bad\nname.yaml", "~definitely_no_such_user_9f3c/c.yaml"):
+        with pytest.raises(ConfigError):
+            resolve_config_path(bad, project_root=root)
+
+
+def test_missing_config_target_is_read_only_defaults(tmp_path):
+    root = tmp_path / "project"
+    default = load_config(None, project_root=root)
+    assert default.irc.nick == "bookarr"
+    assert not (root / "configs" / "bookarr.yaml").exists()
+    explicit = root / "nested" / "custom.yaml"
+    loaded = load_config(str(explicit), project_root=root)
+    assert loaded.irc.nick == "bookarr"
+    assert not explicit.exists()
+
+
+def test_ensure_default_config_writes_full_plain_defaults(tmp_path):
+    root = tmp_path / "project"
+    target = resolve_config_path(None, project_root=root)
+    defaults = load_config(None, project_root=root)
+    assert ensure_default_config(target) is True
+    text = target.read_text(encoding="utf-8")
+    assert text.endswith("\n")
+    assert not any(line.lstrip().startswith("#") for line in text.splitlines())
+    raw = yaml.safe_load(text)
+    assert list(raw) == ["irc", "search", "wait", "retry", "logging", "database"]
+    assert raw["irc"]["nick"] == "bookarr"
+    assert raw["irc"]["realname"] == "Bookarr"
+    assert raw["irc"]["allow_private_dcc"] is False
+    assert raw["irc"]["networks"] == {
+        "undernet": {"host": "irc.undernet.org", "port": 6667},
+        "irchighway": {"host": "irc.irchighway.net", "port": 6667},
+    }
+    assert [channel["name"] for channel in raw["irc"]["channels"]] == ["#Bookz", "#ebooks"]
+    assert all(
+        set(channel) == {"name", "network", "search_command", "search_bot", "result_pattern"}
+        for channel in raw["irc"]["channels"]
+    )
+    assert raw["search"] == {"output_dir": "downloads"}
+    assert raw["wait"] == {
+        "search_seconds": 10.0,
+        "download_seconds": 10.0,
+        "search_reply_seconds": 30.0,
+        "dcc_offer_seconds": 60.0,
+        "dcc_idle_seconds": 120.0,
+    }
+    assert raw["retry"] == {
+        "pack_retries": 3,
+        "pack_backoff_seconds": 10.0,
+        "join_retries": 3,
+        "join_backoff_seconds": 30.0,
+    }
+    assert raw["logging"] == {"level": "INFO", "path": "logs/bookarr.log"}
+    assert raw["database"] == {"path": "db/Bookarr.db"}
+    assert load_config(str(target), project_root=root) == defaults
+
+
+def test_ensure_default_config_creates_parents_and_never_overwrites(tmp_path):
+    nested = tmp_path / "new" / "nested" / "bookarr.yaml"
+    assert ensure_default_config(nested) is True
+    assert nested.is_file()
+    existing = tmp_path / "existing.yaml"
+    existing.write_text("wait:\n  search_seconds: 4\n", encoding="utf-8")
+    before = existing.read_bytes()
+    assert ensure_default_config(existing) is False
+    assert existing.read_bytes() == before
+
+
+def test_ensure_default_config_does_not_overwrite_concurrent_creation(tmp_path, monkeypatch):
+    target = tmp_path / "bookarr.yaml"
+    original = "wait:\n  search_seconds: 4\n"
+    target.write_text(original, encoding="utf-8")
+    real_exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda self: False if self == target else real_exists(self))
+    assert ensure_default_config(target) is False
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_ensure_default_config_errors_for_directory_and_blocked_parent(tmp_path):
+    directory_target = tmp_path / "dir.yaml"
+    directory_target.mkdir()
+    with pytest.raises(ConfigError):
+        ensure_default_config(directory_target)
+    blocked = tmp_path / "blocked"
+    blocked.write_text("x", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        ensure_default_config(blocked / "config.yaml")
+    assert not (blocked / "config.yaml").exists()
+
+
+def test_ensure_default_config_cleans_up_partial_file_on_write_failure(tmp_path, monkeypatch):
+    target = tmp_path / "configs" / "bookarr.yaml"
+    real_open = Path.open
+
+    class FailingWriter:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def write(self, text):
+            raise OSError("disk full")
+
+    def fake_open(self, *args, **kwargs):
+        if self == target and args and args[0] == "x":
+            target.parent.mkdir(parents=True, exist_ok=True)
+            real_open(self, "x", encoding="utf-8").close()
+            return FailingWriter()
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    with pytest.raises(ConfigError):
+        ensure_default_config(target)
+    assert not target.exists()
+
+
+def test_config_path_oserror_becomes_config_error(tmp_path):
+    too_long = tmp_path / ("a" * 300)
+    with pytest.raises(ConfigError):
+        load_config(str(too_long), project_root=tmp_path)
+    with pytest.raises(ConfigError):
+        ensure_default_config(too_long)
+
+
+def test_ensure_default_config_cleanup_error_does_not_mask_config_error(tmp_path, monkeypatch):
+    target = tmp_path / "configs" / "bookarr.yaml"
+    real_open = Path.open
+
+    class FailingWriter:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def write(self, text):
+            raise OSError("disk full")
+
+    def fake_open(self, *args, **kwargs):
+        if self == target and args and args[0] == "x":
+            target.parent.mkdir(parents=True, exist_ok=True)
+            real_open(self, "x", encoding="utf-8").close()
+            return FailingWriter()
+        return real_open(self, *args, **kwargs)
+
+    def fail_unlink(self, *args, **kwargs):
+        raise OSError("cannot unlink")
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with pytest.raises(ConfigError):
+        ensure_default_config(target)
+
+
+def test_nick_override_precedence_and_validation(tmp_path):
+    config_file = tmp_path / "nick.yaml"
+    config_file.write_text("irc:\n  nick: from-yaml\n", encoding="utf-8")
+    overridden = load_config(str(config_file), project_root=tmp_path, overrides=ConfigOverrides(nick="alice"))
+    assert overridden.irc.nick == "alice"
+    assert load_config(str(config_file), project_root=tmp_path).irc.nick == "from-yaml"
+    assert load_config(None, project_root=tmp_path).irc.nick == "bookarr"
+    for bad in ("", "   ", "bad/name", "a" * 31, "-leading", "bad\nnick", "b\u00f6okarr"):
+        with pytest.raises(ConfigError):
+            load_config(None, project_root=tmp_path, overrides=ConfigOverrides(nick=bad))

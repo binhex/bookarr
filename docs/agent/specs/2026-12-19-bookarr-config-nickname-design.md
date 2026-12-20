@@ -240,6 +240,10 @@ is generated at that resolved PATH after input validation.
   path resolution, generation content/round-trip/parents/no-overwrite/failure, CLI timing and
   `--nick`, IRC source-less NOTICE/CTCP handling, and registration rejection reporting.
 - `docs/agent/glossary.md`, `docs/agent/decisions/0005-config-auto-generation.md`, and this spec.
+- Behavior-preserving complexity refactors from tech-debt remediation also touch `src/bookarr/runner.py`,
+  `src/bookarr/library.py`, `src/bookarr/search.py`, and `src/bookarr/xdcc.py`, plus extracted private
+  helpers in `src/bookarr/config.py`, `src/bookarr/cli.py`, and `src/bookarr/irc_client.py`; no public
+  behavior changes.
 
 ## Testing Requirements
 

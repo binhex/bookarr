@@ -69,6 +69,22 @@ def _read_opf_metadata(path: Path) -> tuple[tuple[str, ...], str | None]:
     return authors, title
 
 
+def _read_epub_metadata(path: Path) -> tuple[tuple[str, ...], str | None]:
+    metadata = ebookmeta.get_metadata(str(path))
+    title = _blank_to_none(metadata.title)
+    if not metadata.author_list:
+        return (), title
+    creators = tuple(name for raw in metadata.author_list if (name := _blank_to_none(raw)))
+    return creators, title
+
+
+def _read_pdf_metadata(path: Path) -> tuple[tuple[str, ...], str | None]:
+    metadata = PdfReader(str(path)).metadata
+    title = _blank_to_none(getattr(metadata, "title", None))
+    author = _blank_to_none(getattr(metadata, "author", None))
+    return ((author,) if author else ()), title
+
+
 def _read_metadata_details(path: Path) -> tuple[tuple[str, ...], str | None]:
     """Return (creator names, title) embedded metadata from a supported e-book path."""
     suffix = path.suffix.lower()
@@ -76,20 +92,10 @@ def _read_metadata_details(path: Path) -> tuple[tuple[str, ...], str | None]:
         return (), None
     try:
         if suffix == ".epub":
-            metadata = ebookmeta.get_metadata(str(path))
-            title = _blank_to_none(metadata.title)
-            creators = (
-                tuple(name for raw in metadata.author_list if (name := _blank_to_none(raw)))
-                if metadata.author_list
-                else ()
-            )
-            return creators, title
+            return _read_epub_metadata(path)
         if suffix in _MOBI_EXTENSIONS:
             return _read_mobi_metadata(path)
-        metadata = PdfReader(str(path)).metadata
-        title = _blank_to_none(getattr(metadata, "title", None))
-        author = _blank_to_none(getattr(metadata, "author", None))
-        return ((author,) if author else ()), title
+        return _read_pdf_metadata(path)
     except Exception as exc:
         logger.debug("failed to read metadata from {}: {}", path, exc)
         return (), None
@@ -170,6 +176,33 @@ def _resolve_book_metadata(
     return creators, author, title
 
 
+def _author_folder(path: Path, root: Path) -> Path | None:
+    relative_parts = path.relative_to(root).parts
+    if len(relative_parts) >= 2:
+        return root / relative_parts[0]
+    return None
+
+
+def _record_creator_authors(
+    creators: tuple[str, ...],
+    path: Path,
+    root: Path,
+    seen_authors: set[str],
+    authors: list[str],
+    author_folders: dict[str, Path],
+) -> None:
+    if not creators:
+        return
+    folder = _author_folder(path, root)
+    for creator in creators:
+        author_key = normalize_text(creator)
+        if author_key not in seen_authors:
+            seen_authors.add(author_key)
+            authors.append(creator)
+        if folder is not None:
+            author_folders.setdefault(author_key, folder)
+
+
 def scan_library(
     library_path: Path,
     *,
@@ -192,17 +225,7 @@ def scan_library(
             skipped_paths.append(path)
             continue
         books.append(OwnedBook(path, title, author, path.suffix.lower(), authors=creators))
-        if not creators:
-            continue
-        relative_parts = path.relative_to(root).parts
-        folder = root / relative_parts[0] if len(relative_parts) >= 2 else None
-        for creator in creators:
-            author_key = normalize_text(creator)
-            if author_key not in seen_authors:
-                seen_authors.add(author_key)
-                authors.append(creator)
-            if folder is not None:
-                author_folders.setdefault(author_key, folder)
+        _record_creator_authors(creators, path, root, seen_authors, authors, author_folders)
 
     for skipped in skipped_paths:
         logger.debug("skipping library file with no usable title: {}", skipped)

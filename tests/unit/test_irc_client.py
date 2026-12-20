@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from loguru import logger
 
 from bookarr.config import ChannelConfig, IrcConfig, NetworkConfig, RetryConfig
 from bookarr.events import ChannelKick, IrcMessage
@@ -719,3 +720,94 @@ def test_manager_kick_queues_channel_kick_event():
     mgr.handle_kick("undernet", "#Bookz")
     assert mgr.get_event(timeout=0.01) == ChannelKick("undernet", "#Bookz")
     mgr.close()
+
+
+def test_source_less_notice_and_ctcp_events_are_ignored():
+    handle = _JaracoClientHandle("undernet")
+    messages = []
+    handle.set_handlers(lambda sender, target, text: messages.append((sender, target, text)), lambda c: None)
+    handle.client.on_privnotice(
+        None, SimpleNamespace(source=None, target="AUTH", arguments=["*** Looking up your hostname..."])
+    )
+    handle.client.on_pubnotice(None, SimpleNamespace(source=SimpleNamespace(), target="#Bookz", arguments=["no nick"]))
+    handle.client.on_privmsg(None, SimpleNamespace(source=None, target="bookarr", arguments=["hello"]))
+    handle.client.on_ctcp(
+        None,
+        SimpleNamespace(
+            source=None,
+            target="bookarr",
+            arguments=["DCC", "SEND raw.epub 127.0.0.1 5000 4"],
+        ),
+    )
+    assert messages == []
+
+
+def test_source_less_notice_does_not_stop_reactor(monkeypatch):
+    handle = _JaracoClientHandle("undernet")
+    processed = []
+    disconnected = []
+    handle.set_disconnect_handler(lambda: disconnected.append(True))
+
+    def process_once(timeout=0):
+        processed.append(timeout)
+        handle.client.on_privnotice(
+            None, SimpleNamespace(source=None, target="AUTH", arguments=["*** Looking up your hostname..."])
+        )
+        handle._stop_event.set()
+
+    monkeypatch.setattr(handle.client, "connect", lambda *args, **kwargs: None)
+    monkeypatch.setattr(handle.client.reactor, "process_once", process_once)
+    handle.connect("irc.undernet.org", 6667, "bookarr", "Bookarr")
+    assert handle._thread is not None
+    handle._thread.join(timeout=1.0)
+    assert processed
+    assert disconnected == []
+    handle.close()
+
+
+def test_registration_rejection_logs_network_nick_and_reason_without_retry(monkeypatch):
+    handle = _JaracoClientHandle("undernet")
+    connect_calls = []
+    monkeypatch.setattr(handle.client, "connect", lambda *a, **k: connect_calls.append((a, k)))
+    monkeypatch.setattr(handle.client.reactor, "process_once", lambda timeout=0: None)
+    disconnected = []
+    handle.set_disconnect_handler(lambda: disconnected.append(True))
+    logged = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+    try:
+        handle.connect("irc.undernet.org", 6667, "alice", "Bookarr")
+        for entry in handle.client.reactor.handlers["nicknameinuse"]:
+            entry.callback(None, SimpleNamespace(type="nicknameinuse"))
+    finally:
+        logger.remove(handler_id)
+        handle.close()
+    assert disconnected
+    assert len(connect_calls) == 1
+    assert any("undernet" in message and "alice" in message and "nicknameinuse" in message for message in logged)
+
+
+def test_manager_registration_rejection_warns_and_continues_other_network():
+    class UnregisteredHandle(FakeHandle):
+        def wait_registered(self, timeout=30.0):
+            return False
+
+    handle = UnregisteredHandle()
+    other = FakeHandle()
+    manager = IrcConnectionManager(
+        make_irc(),
+        RetryConfig(),
+        handles={"undernet": handle, "other": other},
+        timer_factory=lambda delay, callback: None,
+    )
+    logged = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+    try:
+        manager.connect_all()
+    finally:
+        logger.remove(handler_id)
+    assert handle.joined == [] and handle.closed
+    assert other.joined == ["#ebooks"]
+    assert manager.connected_networks() == {"other"}
+    assert ("other", "#ebooks") in manager.available_channels()
+    assert any("undernet" in message and "bookarr" in message for message in logged)
+    manager.close()

@@ -85,20 +85,47 @@ def _validate_dcc_host(host: str, allow_private_hosts: bool) -> None:
         raise XdccError(f"refusing non-global DCC host {host!r}; set irc.allow_private_dcc to allow private hosts")
 
 
+def _supported_suffix(value: str) -> str:
+    suffix = value.lower()
+    if suffix and not suffix.startswith("."):
+        suffix = f".{suffix}"
+    return suffix if suffix in SUPPORTED_EXTENSIONS else ""
+
+
 def _temp_name(filename: str, expected_suffix: str) -> str:
     path = Path(filename)
     raw_suffix = path.suffix.lower()
-    suffix = raw_suffix if raw_suffix in SUPPORTED_EXTENSIONS else ""
+    raw_supported = _supported_suffix(raw_suffix)
+    suffix = raw_supported if raw_supported else _supported_suffix(expected_suffix)
     if not suffix:
-        expected = expected_suffix.lower()
-        if expected and not expected.startswith("."):
-            expected = f".{expected}"
-        suffix = expected if expected in SUPPORTED_EXTENSIONS else ""
-    if suffix:
-        stem_source = path.stem if raw_suffix else (path.name or filename)
-        stem = sanitize_filename(stem_source, max_bytes=216 - len(suffix.encode("utf-8")))
-        return stem + suffix
-    return sanitize_filename(filename, max_bytes=216)
+        return sanitize_filename(filename, max_bytes=216)
+    stem_source = path.stem if raw_suffix else (path.name or filename)
+    stem = sanitize_filename(stem_source, max_bytes=216 - len(suffix.encode("utf-8")))
+    return stem + suffix
+
+
+def _check_offer_size(size: int) -> None:
+    if size <= 0:
+        raise XdccError("DCC offer size must be positive")
+    if size > 0xFFFFFFFF:
+        raise XdccError(f"DCC offer size {size} exceeds the 4 GiB limit")
+
+
+def _receive_to_part(connection: socket.socket, part_path: Path, offer: DccOffer) -> int:
+    total = 0
+    with part_path.open("wb") as handle:
+        while True:
+            chunk = connection.recv(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > offer.size:
+                raise XdccError(f"DCC transfer exceeded offered size {offer.size}")
+            handle.write(chunk)
+            connection.sendall(struct.pack(">I", total))
+            if total == offer.size:
+                break
+    return total
 
 
 def download_offer(
@@ -111,31 +138,16 @@ def download_offer(
     expected_suffix: str = "",
 ) -> Path:
     """Download a DCC offer into destination_dir and return the completed hidden temp path."""
-    if offer.size <= 0:
-        raise XdccError("DCC offer size must be positive")
-    if offer.size > 0xFFFFFFFF:
-        raise XdccError(f"DCC offer size {offer.size} exceeds the 4 GiB limit")
+    _check_offer_size(offer.size)
     _validate_dcc_host(offer.host, allow_private_hosts)
     destination_dir.mkdir(parents=True, exist_ok=True)
     temp_name = _temp_name(offer.filename, expected_suffix)
     part_path = destination_dir / f".{uuid4().hex}-{temp_name}.part"
     final_path = part_path.with_suffix("")
-    total = 0
     try:
         with socket.create_connection((offer.host, offer.port), timeout=connect_timeout) as connection:
             connection.settimeout(idle_timeout)
-            with part_path.open("wb") as handle:
-                while True:
-                    chunk = connection.recv(65536)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > offer.size:
-                        raise XdccError(f"DCC transfer exceeded offered size {offer.size}")
-                    handle.write(chunk)
-                    connection.sendall(struct.pack(">I", total))
-                    if total == offer.size:
-                        break
+            total = _receive_to_part(connection, part_path, offer)
         if total != offer.size:
             raise XdccError(f"DCC transfer size mismatch: expected {offer.size}, got {total}")
         part_path.replace(final_path)
