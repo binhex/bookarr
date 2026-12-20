@@ -75,8 +75,12 @@ def test_candidate_query_matching_and_groups():
     unknown = Candidate("undernet", "#Bookz", "bot3", 2, "Title.epub", "Title", None)
     other = Candidate("undernet", "#Bookz", "bot4", 3, "Other - Title.epub", "Title", "Other")
     assert candidate_matches_query(a, Query("author", " AUTHOR "))
-    assert candidate_matches_query(unknown, Query("author", "Anyone"))
+    assert not candidate_matches_query(unknown, Query("author", "Anyone"))
     assert not candidate_matches_query(other, Query("author", "Author"))
+    assert candidate_matches_query(
+        Candidate("undernet", "#Bookz", "bot5", 4, "Fifty Shades.epub", "Fifty Shades", "James, E. L."),
+        Query("author", "el james"),
+    )
     assert candidate_matches_query(a, Query("title", "title"))
     assert not candidate_matches_query(unknown, Query("title", "Other"))
     owned = [OwnedBook(Path("/lib/x.epub"), "Title", "Author", ".epub")]
@@ -247,6 +251,65 @@ def test_annotated_title_stripping_preserves_non_format_parentheses():
     )
     assert candidates[0].title == "Dune (Dune Chronicles, Book 1)"
     groups = build_candidate_groups(Query("title", "Dune (Dune Chronicles, Book 1)"), candidates, [])
+    assert len(groups) == 1
+
+
+def test_live_archive_queries_filter_unrelated_formats():
+    text = (
+        "!AlternaServ [Book] UFO.Crash.Secrets.at.Wright.Patterson.Air.Force.Base.James.W.Moseley.pdf\n"
+        "!AlternaServ McAndrew,_James_-_Roswell_Report;_Fact_vs._Fiction_(1995).pdf\n"
+        "!adiroman The Sun Down Motel by Simone St. James.epub\n"
+        "!Bsk James,_E._L._-_Fifty_Shades_of_Grey.epub\n"
+        "!artemis_serv 062a76aa057f | brave vessel_ the true tale of the castaways.epub\n"
+        "!Bsk Warhammer_40K_-_[Blood_Angels_02]_-_Deus_Sanguinius_-_James_Swallow.epub\n"
+    )
+    candidates = parse_search_results_text(text, network="undernet", channel="#Bookz")
+    parsed = [(c.author, c.title) for c in candidates]
+    assert parsed == [
+        (None, "UFO.Crash.Secrets.at.Wright.Patterson.Air.Force.Base.James.W.Moseley"),
+        ("McAndrew, James", "Roswell Report; Fact vs. Fiction (1995)"),
+        ("Simone St. James", "The Sun Down Motel"),
+        ("James, E. L.", "Fifty Shades of Grey"),
+        (None, "brave vessel the true tale of the castaways"),
+        ("James Swallow", "Deus Sanguinius"),
+    ]
+    author_groups = build_candidate_groups(Query("author", "el james"), candidates, [])
+    assert [group.candidates[0].title for group in author_groups] == ["Fifty Shades of Grey"]
+    warhammer_groups = build_candidate_groups(Query("author", "James Swallow"), candidates, [])
+    assert [group.candidates[0].title for group in warhammer_groups] == ["Deus Sanguinius"]
+    title_groups = build_candidate_groups(Query("title", "The Sun Down Motel"), candidates, [])
+    assert [group.candidates[0].author for group in title_groups] == ["Simone St. James"]
+
+
+def test_trailing_annotation_is_stripped_from_author():
+    candidates = parse_search_results_text(
+        "!adiroman The Sun Down Motel by Simone St. James (epub).epub\n", network="undernet", channel="#Bookz"
+    )
+    assert (candidates[0].author, candidates[0].title) == ("Simone St. James", "The Sun Down Motel")
+    groups = build_candidate_groups(Query("author", "Simone St. James"), candidates, [])
+    assert len(groups) == 1
+
+
+def test_channel_reply_trailing_annotation_is_stripped_from_author():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    candidate = state.parse(msg("#12 The Sun Down Motel by Simone St. James (epub).epub"))
+    assert candidate is not None
+    assert (candidate.author, candidate.title) == ("Simone St. James", "The Sun Down Motel")
+
+
+def test_series_filename_with_title_parts_and_trailing_annotation():
+    candidates = parse_search_results_text(
+        "!Bsk Warhammer_40K_-_[Blood_Angels_02]_-_Deus_Sanguinius_-_Part_2_-_James_Swallow_[epub].epub\n",
+        network="undernet",
+        channel="#Bookz",
+    )
+    assert (candidates[0].author, candidates[0].title) == ("James Swallow", "Deus Sanguinius - Part 2")
+
+
+def test_title_only_by_filename_archive_remains_unparsed():
+    candidates = parse_search_results_text("!Bsk Death by Black Hole.epub\n", network="undernet", channel="#Bookz")
+    assert (candidates[0].author, candidates[0].title) == (None, "Death by Black Hole")
+    groups = build_candidate_groups(Query("title", "Death by Black Hole"), candidates, [])
     assert len(groups) == 1
 
 

@@ -1,7 +1,10 @@
 """Unit tests for Bookarr normalization and filename helpers."""
 
+from pathlib import Path
+
 import pytest
 
+from bookarr.library import OwnedBook, is_owned, parse_filename_metadata
 from bookarr.normalize import (
     SUPPORTED_EXTENSIONS,
     is_normalized_match,
@@ -40,6 +43,118 @@ def test_split_filename_stem():
     assert split_filename_stem("Author - Title") == ("Author", "Title")
     assert split_filename_stem("Author - Title - Part 2") == ("Author", "Title - Part 2")
     assert split_filename_stem("Just a title") == (None, "Just a title")
+    assert split_filename_stem("McAndrew,_James_-_Roswell_Report") == ("McAndrew, James", "Roswell Report")
+    assert split_filename_stem("James,_E._L._-_Fifty_Shades_of_Grey") == (
+        "James, E. L.",
+        "Fifty Shades of Grey",
+    )
+    assert split_filename_stem("The Sun Down Motel by Simone St. James") == (
+        "Simone St. James",
+        "The Sun Down Motel",
+    )
+    assert split_filename_stem("Stand by Me by Stephen King") == ("Stephen King", "Stand by Me")
+    assert split_filename_stem("Death by Black Hole") == (None, "Death by Black Hole")
+    assert split_filename_stem("Cabin by the Lake") == (None, "Cabin by the Lake")
+    assert split_filename_stem("Murder by the Book") == (None, "Murder by the Book")
+    assert split_filename_stem("Death by Chocolate") == (None, "Death by Chocolate")
+    assert split_filename_stem("Candide by Voltaire") == (None, "Candide by Voltaire")
+    assert split_filename_stem("The House by the Lake") == (None, "The House by the Lake")
+    assert parse_filename_metadata(Path("/lib/The Sun Down Motel by Simone St. James.epub"), Path("/lib")) == (
+        "Simone St. James",
+        "The Sun Down Motel",
+    )
+    assert parse_filename_metadata(Path("/lib/Author/Title (epub).epub"), Path("/lib")) == ("Author", "Title")
+    library_author, library_title = parse_filename_metadata(Path("/lib/Author - Title (epub).epub"), Path("/lib"))
+    assert (library_author, library_title) == ("Author", "Title")
+    owned = [OwnedBook(Path("/lib/Author - Title.epub"), library_title, library_author, ".epub")]
+    assert is_owned("Title", "Author", owned)
+    assert split_filename_stem("[Book] - Title") == (None, "Title")
+    assert split_filename_stem("John Smith - [Book 1] - The Title") == ("John Smith", "The Title")
+    assert split_filename_stem("Smith, John - [Book 1] - The Title") == ("Smith, John", "The Title")
+    assert split_filename_stem("Mercedes Lackey & James Mallory - [Book] - Title") == (
+        "Mercedes Lackey & James Mallory",
+        "Title",
+    )
+    assert split_filename_stem("Weis, Margaret - [Book] - Dragons of Autumn Twilight") == (
+        "Weis, Margaret",
+        "Dragons of Autumn Twilight",
+    )
+    assert split_filename_stem("Saga, Volume 1 - [Book] - Dragons of Autumn") == (
+        "Saga, Volume 1",
+        "Dragons of Autumn",
+    )
+    assert split_filename_stem("Author - Title - [Tag] - Extra") == ("Author", "Title - [Tag] - Extra")
+    assert split_filename_stem("Author (UK) - Title") == ("Author", "Title")
+    assert split_filename_stem("Author [retail] - Title") == ("Author", "Title")
+    assert split_filename_stem("Warhammer_40K_-_[Blood_Angels_02]_-_Deus_Sanguinius_-_James_Swallow_[UK]_[epub]") == (
+        "James Swallow",
+        "Deus Sanguinius",
+    )
+    assert split_filename_stem("[Book] [Fiction] Title") == (None, "Title")
+    assert split_filename_stem("[Book] 062a76aa057f | Title") == (None, "Title")
+    assert split_filename_stem("Warhammer_40K_-_[Blood_Angels_02]_-_Deus_Sanguinius_-_James_Swallow") == (
+        "James Swallow",
+        "Deus Sanguinius",
+    )
+    assert split_filename_stem("[Dragonlance] - [Book] - Dragons of Autumn Twilight - Margaret Weis") == (
+        "Margaret Weis",
+        "Dragons of Autumn Twilight",
+    )
+    assert split_filename_stem("Warhammer_40K_-_[Blood_Angels_02]_-_Deus_Sanguinius_-_Part_2_-_James_Swallow") == (
+        "James Swallow",
+        "Deus Sanguinius - Part 2",
+    )
+    assert split_filename_stem("Warhammer_40K_-_[Blood_Angels_02]_-_Deus_Sanguinius_-_James_Swallow_[epub]") == (
+        "James Swallow",
+        "Deus Sanguinius",
+    )
+    assert split_filename_stem("Series - [Tag1] - [Tag2] - Title - Author") == ("Author", "Title")
+    assert split_filename_stem("Warhammer_40K_-_[Blood_Angels_02]_-_Deus_Sanguinius_-_James_Swallow_[UK]_(epub)") == (
+        "James Swallow",
+        "Deus Sanguinius",
+    )
+    assert split_filename_stem("Warhammer_40K_-_[Blood_Angels_02]_-_Deus_Sanguinius") == (
+        None,
+        "Deus Sanguinius",
+    )
+    assert split_filename_stem("[Book] UFO.Crash.Secrets") == (None, "UFO.Crash.Secrets")
+    assert split_filename_stem("062a76aa057f | brave vessel_ the true tale") == (
+        None,
+        "brave vessel the true tale",
+    )
+
+
+def test_is_normalized_match_author_order_and_initials():
+    assert is_normalized_match("Fifty Shades", "James, E. L.", "fifty shades", "E L James")
+    assert is_normalized_match("Fifty Shades", "El James", "fifty shades", "E.L. James")
+    assert not is_normalized_match("Roswell Report", "McAndrew, James", "Roswell Report", "El James")
+    assert not is_normalized_match(
+        "Deliverance of Dragons",
+        "Lackey, Mercedes & Mallory, James",
+        "Deliverance of Dragons",
+        "El James",
+    )
+
+
+def test_is_normalized_match_author_equivalence_and_comma_variants():
+    assert is_normalized_match(
+        "Good Omens",
+        "Terry Pratchett & Neil Gaiman",
+        "good omens",
+        "Terry Pratchett and Neil Gaiman",
+    )
+    assert is_normalized_match("Book", "John Smith, Jr.", "Book", "John Smith Jr.")
+    assert is_normalized_match("Book", "O'Reilly Media, Inc.", "Book", "O'Reilly Media Inc")
+    assert is_normalized_match("Book", "McAndrew, James", "Book", "McAndrew James")
+    assert is_normalized_match("Book", "Smith, John; Doe, Jane", "Book", "Doe, Jane")
+    assert is_normalized_match("Book", "Smith, John, Jr.", "Book", "John Smith Jr.")
+    assert is_normalized_match("Book", "Smith, John Jr.", "Book", "John Smith Jr.")
+    assert not is_normalized_match("Book", " & ", "Book", "Someone")
+
+
+def test_author_matching_normalizes_unicode_forms():
+    assert is_normalized_match("Book", "José", "Book", "Jose\u0301")
+    assert is_normalized_match("Book", "Jose\u0301", "Book", "José")
 
 
 def test_sanitize_filename_strips_paths_and_unsafe_chars():

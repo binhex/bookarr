@@ -1,6 +1,7 @@
 """Unit tests for Bookarr runner destination naming and single-candidate downloads."""
 
 import socket
+import sqlite3
 import threading
 import time
 from dataclasses import replace
@@ -8,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from loguru import logger
 
 from bookarr.config import load_config
 from bookarr.db import PackRepository, PackSpec
@@ -152,7 +154,13 @@ def test_download_candidate_existing_destination_is_not_overwritten(tmp_path):
 def test_download_candidate_retries_with_backoff_then_fails(tmp_path):
     cfg, irc, repo, pacer, ft = make_env(tmp_path)
     cfg = replace(cfg, wait=replace(cfg.wait, download_seconds=1, dcc_offer_seconds=0.5))
-    irc.script = lambda n, t, text: None
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def failing_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        raise XdccError("transfer failed")
+
     result = download_candidate(
         candidate(),
         config=cfg,
@@ -161,13 +169,43 @@ def test_download_candidate_retries_with_backoff_then_fails(tmp_path):
         pacer=pacer,
         destination_dir=tmp_path / "downloads",
         mode="search",
-        downloader=lambda o, d, i: Path("unused"),
+        downloader=failing_download,
         clock=ft.clock,
         sleeper=ft.sleeper,
     )
-    assert not result.success and result.error is not None
+    assert not result.success and result.error == "transfer failed"
     assert len(irc.sent) == 4
     assert ft.sleeps.count(10.0) == 1 and ft.sleeps.count(20.0) == 1 and ft.sleeps.count(40.0) == 1
+
+
+def test_download_candidate_does_not_retry_when_no_dcc_offer(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(cfg, wait=replace(cfg.wait, download_seconds=1, dcc_offer_seconds=0.5))
+    irc.script = lambda n, t, text: None
+    warnings: list[str] = []
+    handler_id = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        result = download_candidate(
+            candidate(),
+            config=cfg,
+            irc=irc,
+            repository=repo,
+            pacer=pacer,
+            destination_dir=tmp_path / "downloads",
+            mode="search",
+            downloader=lambda o, d, i: Path("unused"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert not result.success and result.error == "no DCC offer received"
+    assert len(irc.sent) == 1
+    assert ft.sleeps == []
+    assert any("after 1 attempt(s)" in line for line in warnings)
+    with sqlite3.connect(cfg.database.path) as connection:
+        record = connection.execute("SELECT status, last_error, attempts FROM packs").fetchone()
+    assert record == ("failed", "no DCC offer received", 1)
 
 
 def test_download_candidate_skips_completed_pack(tmp_path):
@@ -670,9 +708,13 @@ def test_resolve_destination_limits_filename_bytes():
 
 def test_download_candidate_logs_pack_failure_after_retries(tmp_path):
     cfg, irc, repo, pacer, ft = make_env(tmp_path)
-    irc.script = lambda n, t, text: None
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
     logged: list[str] = []
-    from loguru import logger
+
+    def failing_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        raise XdccError("transfer failed")
 
     handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
     try:
@@ -684,15 +726,59 @@ def test_download_candidate_logs_pack_failure_after_retries(tmp_path):
             pacer=pacer,
             destination_dir=tmp_path / "downloads",
             mode="search",
-            downloader=lambda o, d, i: Path("unused"),
+            downloader=failing_download,
             clock=ft.clock,
             sleeper=ft.sleeper,
         )
     finally:
         logger.remove(handler_id)
     assert not result.success
+    assert len(irc.sent) == 4
+    assert any("after 4 attempt(s)" in line for line in logged)
     assert any("pack" in line.lower() and "failed" in line.lower() for line in logged)
     assert any("Author - Title.epub" in line for line in logged)
+
+
+def test_download_candidate_retries_transfer_then_stops_on_no_dcc_offer(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(cfg, wait=replace(cfg.wait, download_seconds=1, dcc_offer_seconds=0.5))
+    sends = 0
+
+    def script(network, target, text):
+        nonlocal sends
+        sends += 1
+        if sends == 1:
+            irc.events.append(IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = script
+
+    def failing_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        raise XdccError("transfer failed")
+
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="WARNING")
+    try:
+        result = download_candidate(
+            candidate(),
+            config=cfg,
+            irc=irc,
+            repository=repo,
+            pacer=pacer,
+            destination_dir=tmp_path / "downloads",
+            mode="search",
+            downloader=failing_download,
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert not result.success and result.error == "no DCC offer received"
+    assert len(irc.sent) == 2
+    assert ft.sleeps.count(10.0) == 1
+    assert any("after 2 attempt(s)" in line for line in logged)
+    with sqlite3.connect(cfg.database.path) as connection:
+        record = connection.execute("SELECT status, last_error, attempts FROM packs").fetchone()
+    assert record == ("failed", "no DCC offer received", 2)
 
 
 def test_resolve_destination_replaces_slashes_in_display_names():

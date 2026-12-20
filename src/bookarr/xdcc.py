@@ -17,6 +17,10 @@ class XdccError(Exception):
     """Raised when an XDCC pack request or DCC transfer fails."""
 
 
+class NoDccOfferError(XdccError):
+    """Raised when a pack request receives no DCC offer before the deadline."""
+
+
 @dataclass(frozen=True)
 class DccOffer:
     """A parsed DCC SEND offer from a bot."""

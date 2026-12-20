@@ -21,7 +21,14 @@ from bookarr.library import OwnedBook, is_owned, read_metadata, read_metadata_cr
 from bookarr.normalize import SUPPORTED_EXTENSIONS, normalize_text, sanitize_filename
 from bookarr.queue import RequestClass, RequestPacer
 from bookarr.search import ChannelSearchState, Query, build_candidate_groups, parse_search_results_text
-from bookarr.xdcc import DccOffer, XdccError, download_offer, format_pack_request, parse_dcc_send
+from bookarr.xdcc import (
+    DccOffer,
+    NoDccOfferError,
+    XdccError,
+    download_offer,
+    format_pack_request,
+    parse_dcc_send,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -306,7 +313,7 @@ def _attempt_pack(
     )
     offer = _wait_for_offer(irc, candidate, config.wait.dcc_offer_seconds, clock)
     if offer is None:
-        raise XdccError("no DCC offer received")
+        raise NoDccOfferError("no DCC offer received")
     temp = _fetch_download(candidate, offer, config, destination_dir, downloader)
     try:
         destination, kept_existing, resolved_author, resolved_title, resolved_authors = _place_download(
@@ -362,7 +369,7 @@ def download_candidate(
     sleeper: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> PackResult:
-    """Request, download and place one candidate pack, retrying failures with backoff.
+    """Request, download and place one candidate pack, retrying failures with backoff except missing DCC offers.
 
     Completed records are skipped only when their recorded destination exists under the current
     target root and their recorded filename matches the candidate, so each library path keeps
@@ -385,7 +392,9 @@ def download_candidate(
         return completed
     preserve_completed = record.status == "completed"
     last_error = "download failed"
+    attempts_made = 0
     for attempt in range(config.retry.pack_retries + 1):
+        attempts_made = attempt + 1
         try:
             return _attempt_pack(
                 candidate,
@@ -402,6 +411,10 @@ def download_candidate(
                 clock=clock,
                 preserve_completed=preserve_completed,
             )
+        except NoDccOfferError as exc:
+            last_error = str(exc)
+            repository.mark_failed(record.id, last_error, preserve_completed=preserve_completed)
+            break
         except Exception as exc:
             last_error = _record_attempt_failure(
                 record.id,
@@ -414,7 +427,7 @@ def download_candidate(
             )
     logger.warning(
         "pack failed after {} attempt(s): network={} channel={} bot={} pack_number={} filename={!r} request={!r}: {}",
-        config.retry.pack_retries + 1,
+        attempts_made,
         candidate.network,
         candidate.channel,
         candidate.bot,
@@ -496,33 +509,44 @@ def _decode_archive_text(data: bytes) -> str:
         return data.decode("cp1252", errors="replace")
 
 
+def _is_zip_data(data: bytes) -> bool:
+    return data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+
+
+def _read_zip_text_members(archive: zipfile.ZipFile) -> str:
+    names = sorted(name for name in archive.namelist() if name.lower().endswith(".txt"))
+    if not names:
+        raise XdccError("search results archive contains no .txt file")
+    if len(names) > _MAX_SEARCH_ARCHIVE_MEMBERS:
+        raise XdccError("search results archive has too many entries")
+    chunks: list[str] = []
+    total = 0
+    for name in names:
+        remaining = _MAX_SEARCH_RESULTS_BYTES - total
+        with archive.open(name) as member:
+            chunk = member.read(remaining + 1)
+        if len(chunk) > remaining:
+            raise XdccError("search results archive text is too large")
+        total += len(chunk)
+        chunks.append(_decode_archive_text(chunk))
+    return "\n".join(chunks)
+
+
+def _extract_zip_search_text(data: bytes, path: Path) -> str:
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            return _read_zip_text_members(archive)
+    except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, zlib.error, lzma.LZMAError) as exc:
+        raise XdccError(f"invalid search results zip archive {path.name}") from exc
+
+
 def _extract_search_results_text(path: Path, *, offer_was_zip: bool) -> str:
     try:
         data = path.read_bytes()
     except OSError as exc:
         raise XdccError(f"cannot read search results file {path.name}: {exc}") from exc
-    is_zip = data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
-    if is_zip:
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                names = sorted(name for name in archive.namelist() if name.lower().endswith(".txt"))
-                if not names:
-                    raise XdccError("search results archive contains no .txt file")
-                if len(names) > _MAX_SEARCH_ARCHIVE_MEMBERS:
-                    raise XdccError("search results archive has too many entries")
-                chunks: list[str] = []
-                total = 0
-                for name in names:
-                    remaining = _MAX_SEARCH_RESULTS_BYTES - total
-                    with archive.open(name) as member:
-                        chunk = member.read(remaining + 1)
-                    if len(chunk) > remaining:
-                        raise XdccError("search results archive text is too large")
-                    total += len(chunk)
-                    chunks.append(_decode_archive_text(chunk))
-                return "\n".join(chunks)
-        except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, zlib.error, lzma.LZMAError) as exc:
-            raise XdccError(f"invalid search results zip archive {path.name}") from exc
+    if _is_zip_data(data):
+        return _extract_zip_search_text(data, path)
     if len(data) > _MAX_SEARCH_RESULTS_BYTES:
         raise XdccError("search results text is too large")
     text = _decode_archive_text(data)
@@ -601,6 +625,129 @@ def _event_matches_channel(channel_cfg: ChannelConfig, event: IrcMessage) -> boo
     return event.target.casefold() == channel_cfg.name.casefold()
 
 
+def _log_ambiguous_network_event(
+    channel_cfg: ChannelConfig,
+    config: AppConfig,
+    event: IrcMessage,
+    state: ChannelSearchState,
+) -> None:
+    ambiguous_offer = parse_dcc_send(event.text)
+    if ambiguous_offer is not None and ambiguous_offer.filename.casefold().endswith((".zip", ".txt")):
+        network_has_search_bot = any(
+            channel.network == channel_cfg.network and channel.search_bot for channel in config.irc.channels
+        )
+        if not state.claim_archive_warning(event.sender, ambiguous_offer):
+            logger.debug(
+                "ignoring repeated search results archive from {!r} on {}: multiple configured channels on network",
+                event.sender,
+                channel_cfg.name,
+            )
+        elif network_has_search_bot:
+            logger.debug(
+                "ignoring search results archive from {!r} on {}: multiple configured channels on network",
+                event.sender,
+                channel_cfg.name,
+            )
+        else:
+            logger.warning(
+                "ignoring search results archive from {!r} on {}: multiple configured channels on network; set search_bot",
+                event.sender,
+                channel_cfg.name,
+            )
+    else:
+        logger.debug(
+            "ignoring private message from {!r} on {}: multiple configured channels on network",
+            event.sender,
+            channel_cfg.name,
+        )
+
+
+def _log_archive_rejection(
+    channel_cfg: ChannelConfig,
+    event: IrcMessage,
+    archive_offer: DccOffer,
+    archive_reason: str,
+    state: ChannelSearchState,
+) -> None:
+    if state.claim_archive_warning(event.sender, archive_offer):
+        logger.warning(
+            "ignoring search results archive from {!r} on {}: {}",
+            event.sender,
+            channel_cfg.name,
+            archive_reason,
+        )
+    else:
+        logger.debug(
+            "ignoring repeated search results archive from {!r} on {}: {}",
+            event.sender,
+            channel_cfg.name,
+            archive_reason,
+        )
+
+
+def _collect_private_archive_candidates(
+    channel_cfg: ChannelConfig,
+    query: Query,
+    config: AppConfig,
+    event: IrcMessage,
+    state: ChannelSearchState,
+    summary: RunSummary,
+    timeout_seconds: float,
+) -> list[Candidate] | None:
+    if parse_dcc_send(event.text) is None:
+        state.observe_private_sender(event.sender, event.text, query.value)
+    archive_offer, archive_reason = _private_archive_decision(event, channel_cfg, state)
+    if archive_offer is None:
+        return None
+    if archive_reason is not None:
+        _log_archive_rejection(channel_cfg, event, archive_offer, archive_reason, state)
+        return []
+    if not state.claim_archive_offer(event.sender, archive_offer):
+        logger.debug(
+            "ignoring duplicate search results archive offer from {!r} on {}",
+            event.sender,
+            channel_cfg.name,
+        )
+        return []
+    archive_candidates = _collect_search_archive(channel_cfg, event, archive_offer, config, summary, timeout_seconds)
+    if archive_candidates is None:
+        state.release_archive_offer(event.sender, archive_offer)
+        return []
+    return archive_candidates
+
+
+def _log_private_fallback(
+    channel_cfg: ChannelConfig,
+    event: IrcMessage,
+    state: ChannelSearchState,
+    *,
+    matches_channel: bool,
+) -> None:
+    if state.trusts_private_sender(event.sender):
+        logger.info(
+            "search bot private message: network={} channel={} sender={!r} text={!r}",
+            event.network,
+            channel_cfg.name,
+            event.sender,
+            event.text,
+        )
+    elif not matches_channel:
+        logger.debug(
+            "ignoring private message from untrusted sender: network={} channel={} sender={!r}",
+            event.network,
+            channel_cfg.name,
+            event.sender,
+        )
+
+
+def _is_ambiguous_auto_network(config: AppConfig, channel_cfg: ChannelConfig, *, is_private: bool) -> bool:
+    return (
+        is_private
+        and not channel_cfg.search_bot
+        and sum(1 for channel in config.irc.channels if channel.network == channel_cfg.network) > 1
+    )
+
+
 def _collect_event_candidates(
     channel_cfg: ChannelConfig,
     query: Query,
@@ -610,100 +757,23 @@ def _collect_event_candidates(
     summary: RunSummary,
     timeout_seconds: float,
 ) -> list[Candidate]:
-    own_nick = config.irc.nick
-    is_private = event.target.casefold() == own_nick.casefold()
-    ambiguous_auto_network = (
-        is_private
-        and not channel_cfg.search_bot
-        and sum(1 for channel in config.irc.channels if channel.network == channel_cfg.network) > 1
-    )
-    if ambiguous_auto_network:
-        ambiguous_offer = parse_dcc_send(event.text)
-        if ambiguous_offer is not None and ambiguous_offer.filename.casefold().endswith((".zip", ".txt")):
-            network_has_search_bot = any(
-                channel.network == channel_cfg.network and channel.search_bot for channel in config.irc.channels
-            )
-            if not state.claim_archive_warning(event.sender, ambiguous_offer):
-                logger.debug(
-                    "ignoring repeated search results archive from {!r} on {}: multiple configured channels on network",
-                    event.sender,
-                    channel_cfg.name,
-                )
-            elif network_has_search_bot:
-                logger.debug(
-                    "ignoring search results archive from {!r} on {}: multiple configured channels on network",
-                    event.sender,
-                    channel_cfg.name,
-                )
-            else:
-                logger.warning(
-                    "ignoring search results archive from {!r} on {}: multiple configured channels on network; set search_bot",
-                    event.sender,
-                    channel_cfg.name,
-                )
-        else:
-            logger.debug(
-                "ignoring private message from {!r} on {}: multiple configured channels on network",
-                event.sender,
-                channel_cfg.name,
-            )
+    is_private = event.target.casefold() == config.irc.nick.casefold()
+    if _is_ambiguous_auto_network(config, channel_cfg, is_private=is_private):
+        _log_ambiguous_network_event(channel_cfg, config, event, state)
         return []
     if is_private:
-        if parse_dcc_send(event.text) is None:
-            state.observe_private_sender(event.sender, event.text, query.value)
-        archive_offer, archive_reason = _private_archive_decision(event, channel_cfg, state)
-        if archive_offer is not None:
-            if archive_reason is not None:
-                if state.claim_archive_warning(event.sender, archive_offer):
-                    logger.warning(
-                        "ignoring search results archive from {!r} on {}: {}",
-                        event.sender,
-                        channel_cfg.name,
-                        archive_reason,
-                    )
-                else:
-                    logger.debug(
-                        "ignoring repeated search results archive from {!r} on {}: {}",
-                        event.sender,
-                        channel_cfg.name,
-                        archive_reason,
-                    )
-                return []
-            if not state.claim_archive_offer(event.sender, archive_offer):
-                logger.debug(
-                    "ignoring duplicate search results archive offer from {!r} on {}",
-                    event.sender,
-                    channel_cfg.name,
-                )
-                return []
-            archive_candidates = _collect_search_archive(
-                channel_cfg, event, archive_offer, config, summary, timeout_seconds
-            )
-            if archive_candidates is None:
-                state.release_archive_offer(event.sender, archive_offer)
-                return []
-            return archive_candidates
+        private_candidates = _collect_private_archive_candidates(
+            channel_cfg, query, config, event, state, summary, timeout_seconds
+        )
+        if private_candidates is not None:
+            return private_candidates
     matches_channel = _event_matches_channel(channel_cfg, event)
     if matches_channel:
         candidate = state.parse(event)
         if candidate is not None:
             return [candidate]
     if is_private:
-        if state.trusts_private_sender(event.sender):
-            logger.info(
-                "search bot private message: network={} channel={} sender={!r} text={!r}",
-                event.network,
-                channel_cfg.name,
-                event.sender,
-                event.text,
-            )
-        elif not matches_channel:
-            logger.debug(
-                "ignoring private message from untrusted sender: network={} channel={} sender={!r}",
-                event.network,
-                channel_cfg.name,
-                event.sender,
-            )
+        _log_private_fallback(channel_cfg, event, state, matches_channel=matches_channel)
     return []
 
 

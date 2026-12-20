@@ -158,7 +158,12 @@ class BookarrGroup(click.Group):
 )
 @click.option("--search-wait", type=float, default=None, help="Seconds to wait after sending a search command.")
 @click.option("--download-wait", type=float, default=None, help="Seconds to wait between download requests.")
-@click.option("--pack-retries", type=int, default=None, help="Number of retries per pack download.")
+@click.option(
+    "--pack-retries",
+    type=int,
+    default=None,
+    help="Number of retries per pack download (missing DCC offers are not retried).",
+)
 @click.option("--join-retries", type=int, default=None, help="Number of retries when rejoining a channel.")
 @click.option("--servers", default=None, help="Comma-separated network specifications (label=host:port).")
 @click.option("--channels", default=None, help="Comma-separated channel specifications (channel@network).")

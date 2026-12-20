@@ -41,7 +41,8 @@ _Avoid_: queued item, job
 
 **Normalized match**:
 Equality of two titles or authors after case, punctuation and common formatting differences are
-removed.
+removed; author comparison also tolerates `&`/`and`/`;` co-author separators, `Last, First` order,
+initials spacing and Unicode NFKC forms.
 
 **Owned book**:
 An IRC search result whose normalized title and author match a book already present in a library

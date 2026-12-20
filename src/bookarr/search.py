@@ -12,6 +12,7 @@ from loguru import logger
 from bookarr.config import ConfigError, validate_nick
 from bookarr.library import is_owned
 from bookarr.normalize import (
+    author_matches,
     normalize_text,
     split_filename_stem,
     strip_supported_extension,
@@ -40,10 +41,6 @@ _FILENAME = re.compile(
 _LEADING_SEPARATORS = re.compile(r"""^[\s:'"|\-–—]+""")
 _SIZE_ANNOTATION = re.compile(r"\d+(?:\.\d+)?\s*(?:b|kb|mb|gb|kib|mib|gib|bytes?)\b", re.IGNORECASE)
 _ANNOTATION = re.compile(r"^(?:\(([^()]*)\)|\[([^\[\]]*)\])\s*")
-_TRAILING_ANNOTATION = re.compile(
-    r"\s*(?:\((?:epub|mobi|azw3?|pdf|retail|uk|us|v\d+)\)|\[(?:epub|mobi|azw3?|pdf|retail|uk|us|v\d+)\])\s*$",
-    re.IGNORECASE,
-)
 _IRC_FORMATTING = re.compile(r"[\x02\x0f\x11\x16\x1d\x1e\x1f]")
 _COLOR_CODE = re.compile(r"\x03(?:\d{1,2}(?:,\d{1,2})?)?")
 _IRC_MAX_MESSAGE_BYTES = 512
@@ -149,7 +146,7 @@ def build_candidate(
     channel: str | None = None,
 ) -> Candidate:
     """Build a candidate from an IRC message and parsed pack details."""
-    author, title = split_filename_stem(strip_supported_extension(filename))
+    author, title = _split_book_filename(filename)
     return Candidate(
         network=message.network,
         channel=channel or message.target,
@@ -166,15 +163,8 @@ def _trigger_pack_number(bot: str, filename: str) -> int:
     return int.from_bytes(digest[:8], "big") & 0x7FFF_FFFF_FFFF_FFFF or 1
 
 
-def _strip_trailing_title_annotations(title: str) -> str:
-    original = title
-    while True:
-        match = _TRAILING_ANNOTATION.search(title)
-        if match is None:
-            return title
-        if match.start() == 0:
-            return original
-        title = title[: match.start()].rstrip()
+def _split_book_filename(filename: str) -> tuple[str | None, str]:
+    return split_filename_stem(strip_supported_extension(filename))
 
 
 def parse_search_results_text(text: str, *, network: str, channel: str) -> list[Candidate]:
@@ -196,8 +186,7 @@ def parse_search_results_text(text: str, *, network: str, channel: str) -> list[
         if len(f"PRIVMSG {channel} :{request}\r\n".encode()) > _IRC_MAX_MESSAGE_BYTES - _IRC_SENDER_PREFIX_MARGIN:
             logger.debug("ignoring search result that exceeds IRC message limit: {!r}", raw_line)
             continue
-        author, title = split_filename_stem(strip_supported_extension(filename))
-        title = _strip_trailing_title_annotations(title)
+        author, title = _split_book_filename(filename)
         candidates.append(
             Candidate(
                 network=network,
@@ -217,7 +206,7 @@ def parse_search_results_text(text: str, *, network: str, channel: str) -> list[
 def candidate_matches_query(candidate: Candidate, query: Query) -> bool:
     """Return whether a candidate matches an author or title query."""
     if query.kind == "author":
-        return candidate.author is None or normalize_text(candidate.author) == normalize_text(query.value)
+        return candidate.author is not None and author_matches(candidate.author, query.value)
     return normalize_text(candidate.title) == normalize_text(query.value)
 
 
@@ -260,6 +249,20 @@ def _parse_pack_number(value: str | None) -> int | None:
     if not 1 <= pack_number <= 999_999:
         return None
     return pack_number
+
+
+def _normalized_notice_text(text: str) -> str:
+    return _IRC_FORMATTING.sub("", _COLOR_CODE.sub("", text)).casefold()
+
+
+def _notice_mentions_query(normalized: str, query_folded: str) -> bool:
+    quoted = f'"{query_folded}"' in normalized or f"'{query_folded}'" in normalized
+    phrase = "your search for" in normalized or "searching for" in normalized
+    return query_folded in normalized and quoted and phrase
+
+
+def _notice_has_bot_marker(normalized: str) -> bool:
+    return "<<searchbot>>" in normalized or (">>" in normalized and "searching for" in normalized)
 
 
 class ChannelSearchState:
@@ -326,17 +329,10 @@ class ChannelSearchState:
         pinned = self._pinned_search_bot()
         if pinned is None or sender.casefold() != pinned.casefold():
             return
-        normalized = _IRC_FORMATTING.sub("", _COLOR_CODE.sub("", text)).casefold()
-        query_folded = query.casefold()
-        if query_folded not in normalized:
+        normalized = _normalized_notice_text(text)
+        if not _notice_mentions_query(normalized, query.casefold()):
             return
-        if f'"{query_folded}"' not in normalized and f"'{query_folded}'" not in normalized:
-            return
-        if "your search for" not in normalized and "searching for" not in normalized:
-            return
-        has_bot_prefix = "<<searchbot>>" in normalized
-        has_searching_arrow = ">>" in normalized and "searching for" in normalized
-        if not (has_bot_prefix or has_searching_arrow):
+        if not _notice_has_bot_marker(normalized):
             return
         self._private_search_bots.add(sender.casefold())
 

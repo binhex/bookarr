@@ -201,18 +201,28 @@ can be unit-tested with fakes.
 - Normalization: drop the file extension; Unicode NFKC; casefold; replace `&` with `and`; strip
   punctuation and replace it with a space; collapse whitespace; trim. Articles are kept.
 - A library book's title/author come from embedded metadata when both exist; otherwise from
-  filename parsing: folder layout `Author/Title.ext` gives author and title; flat
-  `Author - Title.ext` gives author and title split on the first ` - `; otherwise title is the
-  stem and author is unknown. Unrecognised layouts are logged and skipped.
+  filename parsing: folder layout `Author/Title.ext` gives author and title; flat filename
+  fallback shares filename parsing with search results: underscores become spaces, trailing
+  format annotations such as `(epub)`, `(UK)` or `[retail]` are stripped from the whole stem and
+  from parsed titles/authors, leading `[Tag]` prefixes and pipe-separated hex hash prefixes are
+  stripped, `Series - [Tag] - Title - Author` (one or more bracketed tag segments; title may
+  contain ` - `) gives author/title, title-only `Series - [Tag] - Title` yields unknown author
+  only when the prefix contains a digit or starts with `[` (and no `,`/`&`/`;`), and otherwise
+  `Author - Title.ext` / `Author_-_Title.ext` splits on the first whitespace-hyphen-whitespace
+  separator with any leading `[Tag] - ` segment(s) dropped from the title. When none apply the
+  cleaned stem is the title with unknown author. `Title by Author` (both library fallback and
+  search results) is parsed only when both title and author have at least two words and the
+  author does not start with a stopword. Unrecognised layouts are logged and skipped.
 - A candidate is an **owned book** when its normalized title equals an existing book's normalized
-  title AND their normalized authors are equal or either side has no author. Otherwise it is a
-  **missing book**.
+  title AND their authors match with order- and initials-tolerant alphanumeric keys (split on
+  `&`, `;` and the word `and`, with `Last, First` keys added alongside the original, all Unicode
+  NFKC-folded) or either side has no author. Otherwise it is a **missing book**.
 
 ### Search mode
 
-- For each `--author` query, all candidates whose parsed candidate author equals the query author
-  (normalized), or whose candidate author is unknown, are considered. One pack per distinct
-  normalized title is requested.
+- For each `--author` query, candidates whose parsed author matches the query author through the
+  same author matching are considered; candidates whose author is unknown never match an author
+  query. One pack per distinct normalized title is requested.
 - For each `--title` query, candidates whose normalized title exactly equals the normalized query
   title are considered. Each `--author` value and each `--title` value is an independent query (no
   author/title pairing or cross-product). One pack per requested title is requested.
@@ -281,9 +291,10 @@ can be unit-tested with fakes.
   overwriting existing library files.
 - If a pack request or transfer fails, it is retried up to `retry.pack_retries` times after the
   initial attempt (default 3 retries) with exponential backoff starting at
-  `retry.pack_backoff_seconds` (default 10s: 10s, 20s, 40s), still subject to queue pacing. A pack
-  still failing is recorded `failed` with its last error and may be requested again on a later run
-  when it appears in search results.
+  `retry.pack_backoff_seconds` (default 10s: 10s, 20s, 40s), still subject to queue pacing. A
+  pack that receives no DCC offer within `wait.dcc_offer_seconds` is not retried further; it is
+  recorded `failed` after that attempt. Any pack still failing is recorded `failed` with its last
+  error and may be requested again on a later run when it appears in search results.
 
 ### IRC pacing, kicks and bans
 
@@ -356,8 +367,10 @@ can be unit-tested with fakes.
 7. Downloads are strictly sequential; no DCC resume; partial `.part` files removed on failure;
    existing destination files are never overwritten.
 8. Search mode scans its output directory for owned books to avoid repeat downloads.
-9. Ownership author comparison tolerates an unknown author on either side. Each `--author` and
-   `--title` value creates an independent query; title queries match on normalized title only.
+9. Ownership author comparison tolerates an unknown author on either side; comparisons use
+   order- and initials-tolerant author keys including `&`/`and`, `;`, and additive `Last, First`
+   variants. Each `--author` and `--title` value creates an independent query; title queries match
+   on normalized title only and unknown-author candidates never match author queries.
 10. Built-in result parser semantics: sender is the bot, filename must have a supported extension,
     pack number must carry an explicit marker; per-channel regex can replace it.
 11. APScheduler daemon fires at the next scheduled cron time only (no immediate startup pass).
