@@ -321,6 +321,112 @@ def test_pinned_bot_notice_strips_italic_formatting():
     assert state.trusts_private_sender("SearchOok")
 
 
+def test_private_sender_observation_accepts_punctuation_normalized_notice_query():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok",
+        '\x031,9\x16\x02<<SearchBot>>\x02\x16 Your search for "\x0312,09T L Swan\x0301,09" has been accepted. Search...',
+        "T.L. Swan",
+    )
+    assert state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_observation_accepts_apostrophe_in_single_quoted_notice():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok",
+        "<<SearchBot>> Your search for 'Devil's Advocate' has been accepted. Searching...",
+        "Devil's Advocate",
+    )
+    assert state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_observation_accepts_double_quote_in_double_quoted_notice():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok",
+        '<<SearchBot>> Your search for "Dune "Messiah"" has been accepted. Searching...',
+        'Dune "Messiah"',
+    )
+    assert state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_observation_ignores_stray_apostrophes_around_notice_quote():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok",
+        "<<SearchBot>> don't your search for \"Title\" has been accepted. you're welcome",
+        "Title",
+    )
+    assert state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_observation_accepts_single_quoted_punctuation_query():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok",
+        "<<SearchBot>> Your search for 'T L Swan' has been accepted. Searching...",
+        "T.L. Swan",
+    )
+    assert state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_observation_rejects_punctuation_only_notice_query():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok", '<<SearchBot>> Your search for "!!!" has been accepted. Searching...', "!!!"
+    )
+    assert not state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_observation_rejects_punctuation_normalized_mismatch():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok", '<<SearchBot>> Your search for "T L Other" has been accepted. Searching...', "T.L. Swan"
+    )
+    assert not state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_observation_rejects_query_matching_internal_quote_subspan():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok",
+        "<<SearchBot>> Your search for 'Devil's Advocate' has been accepted. Searching...",
+        "Devil",
+    )
+    assert not state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_observation_accepts_trailing_quoted_text():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok",
+        '<<SearchBot>> Your search for "Title" has been accepted. Searching for "Other"',
+        "Title",
+    )
+    assert state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_observation_accepts_earlier_non_query_phrase():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok",
+        '<<SearchBot>> Searching for results... Your search for "Title" has been accepted',
+        "Title",
+    )
+    assert state.trusts_private_sender("SearchOok")
+
+
+def test_private_sender_observation_accepts_colon_separator_before_query():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "SearchOok",
+        '<<SearchBot>> Your search for: "Title" has been accepted',
+        "Title",
+    )
+    assert state.trusts_private_sender("SearchOok")
+
+
 def test_parse_search_results_text_rejects_invalid_bot_entries():
     text = "!bad@bot Author - Title.epub\n!1bot Author - Title.epub\n!okbot Short.epub\n"
     candidates = parse_search_results_text(text, network="undernet", channel="#Bookz")

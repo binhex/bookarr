@@ -255,10 +255,51 @@ def _normalized_notice_text(text: str) -> str:
     return _IRC_FORMATTING.sub("", _COLOR_CODE.sub("", text)).casefold()
 
 
-def _notice_mentions_query(normalized: str, query_folded: str) -> bool:
-    quoted = f'"{query_folded}"' in normalized or f"'{query_folded}'" in normalized
-    phrase = "your search for" in normalized or "searching for" in normalized
-    return query_folded in normalized and quoted and phrase
+_NOTICE_QUERY_PHRASES = ("your search for", "searching for")
+
+
+def _notice_query_openings(normalized: str) -> list[tuple[int, int]]:
+    openings: list[tuple[int, int]] = []
+    for phrase in _NOTICE_QUERY_PHRASES:
+        start = normalized.find(phrase)
+        while start != -1:
+            quote_start = start + len(phrase)
+            while quote_start < len(normalized) and (
+                normalized[quote_start].isspace() or normalized[quote_start] in ":-"
+            ):
+                quote_start += 1
+            if quote_start < len(normalized) and normalized[quote_start] in "\"'":
+                openings.append((start, quote_start))
+            start = normalized.find(phrase, start + 1)
+    openings.sort()
+    return openings
+
+
+def _notice_quoted_query(normalized: str, quote_start: int, limit: int) -> str | None:
+    quote = normalized[quote_start]
+    closing: int | None = None
+    for end in range(quote_start + 1, limit):
+        if normalized[end] != quote:
+            continue
+        if end + 1 < limit and normalized[end + 1].isalnum():
+            continue
+        closing = end
+    if closing is None:
+        return None
+    return normalized[quote_start + 1 : closing]
+
+
+def _notice_mentions_query(normalized: str, query: str) -> bool:
+    expected = normalize_text(query)
+    if not expected:
+        return False
+    openings = _notice_query_openings(normalized)
+    for index, (_, quote_start) in enumerate(openings):
+        limit = openings[index + 1][0] if index + 1 < len(openings) else len(normalized)
+        quoted = _notice_quoted_query(normalized, quote_start, limit)
+        if quoted is not None and normalize_text(quoted) == expected:
+            return True
+    return False
 
 
 def _notice_has_bot_marker(normalized: str) -> bool:
@@ -330,7 +371,7 @@ class ChannelSearchState:
         if pinned is None or sender.casefold() != pinned.casefold():
             return
         normalized = _normalized_notice_text(text)
-        if not _notice_mentions_query(normalized, query.casefold()):
+        if not _notice_mentions_query(normalized, query):
             return
         if not _notice_has_bot_marker(normalized):
             return
