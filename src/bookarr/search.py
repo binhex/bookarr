@@ -274,10 +274,33 @@ def _normalized_notice_text(text: str) -> str:
 
 
 _NOTICE_QUERY_PHRASES = ("your search for", "searching for")
+_NOTICE_QUOTE_CONTINUATION = re.compile(
+    r"^[\s.,;:!?-]*(?:"
+    r"has\s+been\s+accepted(?=\s*(?:[.,;!?]|$|\band\b|\bsearching\b|\bplease\b))|"
+    r"has\s+returned\s+\d+\s+match(?:es)?\b(?=\s*(?:[.,;!?]+\s*(?:$|\b(?:sending|results|searching|please|and)\b)|$|\b(?:and|searching|please|sending)\b))|"
+    r"returned\s+\d+\s+match(?:es)?\b(?=\s*(?:[.,;!?]+\s*(?:$|\b(?:sending|results|searching|please|and)\b)|$|\b(?:and|searching|please|sending)\b))|"
+    r"was\s+accepted(?=\s*(?:[.,;!?]+\s*(?:$|\b(?:and|searching|please)\b)|$|\b(?:and|searching|please)\b))|"
+    r"accepted(?=\s*(?:[.,;!?]+\s*(?:$|\b(?:and|searching|please)\b)|$|\b(?:and|searching|please)\b))|"
+    r"searching(?=\s*(?:[.,;!?]+\s*(?:$|\b(?:and|please)\b)|$|\b(?:and|please)\b))|"
+    r"please\s+wait(?=\s*(?:[.,;!?]+\s*(?:$|\b(?:searching|please|and)\b)|$|\b(?:and|searching|please)\b))|"
+    r"is\s+being\s+processed(?=\s*(?:[.,;!?]+\s*(?:$|\b(?:searching|please|and)\b)|$|\b(?:and|searching|please)\b))"
+    r")"
+)
+_NOTICE_QUOTE_END = re.compile(r"^[\s\"'.,;:!?-]*$")
+
+
+def _structural_quote_count(value: str, quote: str) -> int:
+    return sum(
+        1
+        for offset, char in enumerate(value)
+        if char == quote
+        and not (offset > 0 and value[offset - 1].isalnum() and offset + 1 < len(value) and value[offset + 1].isalnum())
+    )
 
 
 def _notice_query_openings(normalized: str) -> list[tuple[int, int]]:
-    openings: list[tuple[int, int]] = []
+    candidates: list[tuple[int, int]] = []
+    skipped: set[tuple[int, int]] = set()
     for phrase in _NOTICE_QUERY_PHRASES:
         start = normalized.find(phrase)
         while start != -1:
@@ -286,36 +309,61 @@ def _notice_query_openings(normalized: str) -> list[tuple[int, int]]:
                 normalized[quote_start].isspace() or normalized[quote_start] in ":-"
             ):
                 quote_start += 1
-            if quote_start < len(normalized) and normalized[quote_start] in "\"'":
-                openings.append((start, quote_start))
+            separated = quote_start > start + len(phrase)
+            if separated and quote_start < len(normalized) and normalized[quote_start] in "\"'":
+                candidates.append((start, quote_start))
+                prefix = normalized[:start].rstrip()
+                if phrase == "searching for" and prefix and prefix[-1] in ".!?":
+                    skipped.add((start, quote_start))
             start = normalized.find(phrase, start + 1)
-    openings.sort()
-    return openings
+    candidates.sort()
+    kept: list[tuple[int, int]] = []
+    for start, quote_start in candidates:
+        nested = any(
+            previous_quote < start
+            and _structural_quote_count(normalized[previous_quote:start], normalized[previous_quote]) % 2 == 1
+            for previous_start, previous_quote in candidates
+            if previous_start < start
+        )
+        if not nested:
+            kept.append((start, quote_start))
+    kept_unsentenced = [opening for opening in kept if opening not in skipped]
+    if kept_unsentenced:
+        return kept_unsentenced
+    return kept
 
 
-def _notice_quoted_query(normalized: str, quote_start: int, limit: int) -> str | None:
+def _notice_quoted_queries(normalized: str, quote_start: int) -> list[str]:
     quote = normalized[quote_start]
-    closing: int | None = None
-    for end in range(quote_start + 1, limit):
+    explicit: list[str] = []
+    fallback: list[str] = []
+    for end in range(quote_start + 1, len(normalized)):
         if normalized[end] != quote:
             continue
-        if end + 1 < limit and normalized[end + 1].isalnum():
+        if end + 1 < len(normalized) and normalized[end + 1].isalnum():
             continue
-        closing = end
-    if closing is None:
-        return None
-    return normalized[quote_start + 1 : closing]
+        suffix = normalized[end + 1 :]
+        candidate = normalized[quote_start + 1 : end]
+        match = _NOTICE_QUOTE_CONTINUATION.match(suffix)
+        if match is not None:
+            tail = suffix[match.end() :]
+            before_terminator = tail.split(".", 1)[0].split("!", 1)[0].split("?", 1)[0]
+            if _structural_quote_count(before_terminator, quote) % 2 == 1:
+                continue
+            explicit.append(candidate)
+        elif _NOTICE_QUOTE_END.match(suffix):
+            fallback.append(candidate)
+    if explicit:
+        return explicit
+    return fallback
 
 
 def _notice_mentions_query(normalized: str, query: str) -> bool:
     expected = normalize_text(query)
     if not expected:
         return False
-    openings = _notice_query_openings(normalized)
-    for index, (_, quote_start) in enumerate(openings):
-        limit = openings[index + 1][0] if index + 1 < len(openings) else len(normalized)
-        quoted = _notice_quoted_query(normalized, quote_start, limit)
-        if quoted is not None and normalize_text(quoted) == expected:
+    for _, quote_start in _notice_query_openings(normalized):
+        if any(normalize_text(quoted) == expected for quoted in _notice_quoted_queries(normalized, quote_start)):
             return True
     return False
 

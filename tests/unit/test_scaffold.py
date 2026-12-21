@@ -75,6 +75,7 @@ def test_key_text_files_end_with_newline():
     root = get_project_root()
     paths = [
         root / "LICENSE",
+        root / ".gitignore",
         root / "configs" / ".gitignore",
         root / "db" / ".gitignore",
         root / "downloads" / ".gitignore",
@@ -82,3 +83,26 @@ def test_key_text_files_end_with_newline():
     ]
     for path in paths:
         assert path.read_bytes().endswith(b"\n"), path
+
+
+def test_root_gitignore_covers_generated_artifacts():
+    lines = (get_project_root() / ".gitignore").read_text(encoding="utf-8").splitlines()
+    expected_lines = {
+        ".venv/",
+        "__pycache__/",
+        "*.py[cod]",
+        ".pytest_cache/",
+        ".mypy_cache/",
+        ".ruff_cache/",
+        ".coverage",
+        ".coverage.*",
+        "coverage.xml",
+        "htmlcov/",
+        "/searches/",
+        ".scratch/",
+        ".vscode/",
+        "*.egg-info/",
+        "progress.md",
+    }
+    for expected in sorted(expected_lines):
+        assert expected in lines, expected

@@ -2,6 +2,7 @@
 
 Date: 2026-12-19
 Status: Draft for user review
+Amended by: [Good User Prioritisation Design](2026-12-21-good-user-prioritisation-design.md)
 
 ## Overview
 
@@ -52,7 +53,7 @@ to Bookarr.
 | Separate search/download waits (default 10s each) through one global serial request queue | One shared wait, per-channel waits, per-bot waits | This spec |
 | Config default `configs/bookarr.yaml`; precedence CLI > YAML > built-in defaults | XDG path, auto-discovery, env-only | This spec |
 | No NickServ support; configured nick only | Env password, plaintext YAML password, keyring | This spec |
-| Multi-channel race resolved as first valid candidate with serial fallback | Parallel requests to all bots, fastest search reply only, fixed channel priority | This spec |
+| Multi-channel race resolved as first valid candidate within title-group order with serial fallback; good-user ranking per the 2026-12-21 spec | Parallel requests to all bots, fastest search reply only, fixed channel priority | This spec |
 | Search bot command configured per channel, with auto-detect fallback | Global template, always auto-detect, CLI-only pattern | This spec |
 | Downloaded file named from embedded metadata, falling back to search result | Parsed search result only, bot filename, title only | This spec |
 | 3 configurable in-run retries with exponential backoff, retried on later runs | Permanent failure after 3, one attempt per run, one attempt permanent | This spec |
@@ -89,6 +90,7 @@ Built-in defaults, matched by `configs/bookarr.yaml` when present:
 irc:
   nick: bookarr
   realname: Bookarr
+  allow_private_dcc: false
   networks:
     undernet:
       host: irc.undernet.org
@@ -109,6 +111,7 @@ irc:
       result_pattern: ""
 search:
   output_dir: downloads
+  prioritize_good_users: true
 wait:
   search_seconds: 10
   download_seconds: 10
@@ -185,7 +188,9 @@ Modules under `src/bookarr/`:
 - `xdcc.py` — send pack request, receive CTCP `DCC SEND` offer, connect and stream file into a
   `.part` file with DCC ACKs, verify byte size, reject unsafe filenames.
 - `runner.py` — orchestrate search and backlog runs: candidate filtering, ownership checks,
-  pack selection (first valid candidate, serial fallback), retries, download placement, run summary.
+  pack selection (first valid candidate in title-group order, with good-user ranking inside each
+  group when `search.prioritize_good_users` is enabled, and serial fallback; see the 2026-12-21
+  good-user prioritisation spec), retries, download placement, run summary.
 - `scheduler.py` — APScheduler `CronTrigger.from_crontab` daemon wiring around the backlog pass.
 - `logger.py`, `utils.py` — existing template helpers, renamed.
 
@@ -272,7 +277,10 @@ can be unit-tested with fakes.
 ### Candidate selection and pack downloads
 
 - When a title is missing and multiple bots/channels offer a candidate, Bookarr takes the first
-  valid candidate in arrival order and requests it. Only if that request fails does it try the
+  valid candidate in title-group order. Within each title group, when
+  `search.prioritize_good_users` is enabled (default), candidates are ordered known good pack
+  users first, neutral next, known bad users last, with arrival order preserved inside each
+  class; when disabled, arrival order is used. Only if that request fails does it try the
   next candidate (serial fallback). No two pack requests for the same normalized title run
   concurrently.
 - Default pack request message: `PRIVMSG <bot> :xdcc send #<pack>`. Live results-archive

@@ -143,6 +143,7 @@ irc:
       result_pattern: ""
 search:
   output_dir: downloads
+  prioritize_good_users: true
 wait:
   search_seconds: 10.0
   download_seconds: 10.0
