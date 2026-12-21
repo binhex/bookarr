@@ -58,3 +58,24 @@ _Avoid_: template config, bootstrap config
 **IRC nickname**:
 The nickname Bookarr registers with an IRC network when connecting; defaults to `bookarr`.
 _Avoid_: client nick, login name
+
+## Download reliability
+
+**Pack user**:
+The IRC bot nick that offers a pack. A pack user is identified by the pair (network, casefolded
+bot nick); the same nick on another network is a different pack user.
+_Avoid_: source user, downloader, uploader, bot account
+
+**Reliability score**:
+The count of a pack user's completed packs minus the count of its failed packs on one network. A
+completed download adds one; any failed pack, including one with no DCC offer, subtracts one.
+_Avoid_: reputation, rating, ratio
+
+**Known good user**:
+A pack user whose reliability score is greater than zero.
+_Avoid_: trusted user, preferred user
+
+**Known bad user**:
+A pack user whose reliability score is less than zero. A pack user with a score of zero is neither
+known good nor known bad.
+_Avoid_: bad actor, blocked user
