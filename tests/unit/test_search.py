@@ -534,3 +534,62 @@ def test_archive_offer_claims_and_warnings_reset_between_queries():
     state.begin_query()
     assert state.claim_archive_offer("SearchOok", offer)
     assert state.claim_archive_warning("attacker", offer)
+
+
+def test_build_candidate_groups_orders_good_neutral_bad_stably():
+    neutral = Candidate("undernet", "#Bookz", "Neutral", 1, "A - Title.epub", "Title", "A")
+    neutral_second = Candidate("undernet", "#Bookz", "AaaNeutral", 5, "A - Title.epub", "Title", "A")
+    bad = Candidate("undernet", "#Bookz", "Bad", 2, "A - Title.epub", "Title", "A")
+    bad_second = Candidate("undernet", "#Bookz", "AaaBad", 6, "A - Title.epub", "Title", "A")
+    good_first = Candidate("undernet", "#Bookz", "GoodOne", 3, "A - Title.epub", "Title", "A")
+    good_second = Candidate("undernet", "#Bookz", "GoodTwo", 4, "A - Title.epub", "Title", "A")
+    scores = {
+        ("undernet", "goodone"): 1,
+        ("undernet", "goodtwo"): 5,
+        ("undernet", "bad"): -2,
+        ("undernet", "aaabad"): -5,
+    }
+    groups = build_candidate_groups(
+        Query("title", "Title"),
+        [neutral, bad, good_first, neutral_second, bad_second, good_second],
+        [],
+        user_scores=scores,
+    )
+    assert [c.bot for c in groups[0].candidates] == [
+        "GoodOne",
+        "GoodTwo",
+        "Neutral",
+        "AaaNeutral",
+        "Bad",
+        "AaaBad",
+    ]
+
+
+def test_build_candidate_groups_matches_casefolded_bot_and_keeps_network_scope():
+    good = Candidate("undernet", "#Bookz", "GoodBot", 1, "A - Title.epub", "Title", "A")
+    other_network = Candidate("irchighway", "#ebooks", "GoodBot", 2, "A - Title.epub", "Title", "A")
+    neutral = Candidate("undernet", "#Bookz", "Neutral", 3, "A - Title.epub", "Title", "A")
+    scores = {("undernet", "goodbot"): 1}
+    groups = build_candidate_groups(Query("title", "Title"), [neutral, other_network, good], [], user_scores=scores)
+    assert [c.network for c in groups[0].candidates] == ["undernet", "undernet", "irchighway"]
+    assert [c.bot for c in groups[0].candidates] == ["GoodBot", "Neutral", "GoodBot"]
+
+
+def test_build_candidate_groups_keeps_title_group_order_when_ranking():
+    first = Candidate("undernet", "#Bookz", "Bad", 1, "A - First.epub", "First", "A")
+    second = Candidate("undernet", "#Bookz", "Good", 2, "A - Second.epub", "Second", "A")
+    groups = build_candidate_groups(
+        Query("author", "A"),
+        [first, second],
+        [],
+        user_scores={("undernet", "good"): 1, ("undernet", "bad"): -1},
+    )
+    assert [g.title_key for g in groups] == ["first", "second"]
+    assert [c.bot for c in groups[0].candidates] == ["Bad"]
+
+
+def test_build_candidate_groups_without_user_scores_keeps_arrival_order():
+    first = Candidate("undernet", "#Bookz", "Bad", 1, "A - Title.epub", "Title", "A")
+    second = Candidate("undernet", "#Bookz", "Good", 2, "A - Title.epub", "Title", "A")
+    groups = build_candidate_groups(Query("title", "Title"), [first, second], [])
+    assert [c.bot for c in groups[0].candidates] == ["Bad", "Good"]

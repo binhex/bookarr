@@ -80,3 +80,46 @@ def test_initialize_handles_special_characters_in_database_path(tmp_path):
         repo.initialize()
         assert path.exists()
         repo.close()
+
+
+def test_user_scores_aggregates_completed_minus_failed(tmp_path):
+    repo = PackRepository(tmp_path / "db.sqlite")
+    repo.initialize()
+    done = repo.get_or_create(spec(pack=1, bot="GoodBot"))
+    repo.mark_completed(done.id, tmp_path / "a.epub")
+    done2 = repo.get_or_create(spec(pack=2, bot="GoodBot"))
+    repo.mark_completed(done2.id, tmp_path / "b.epub")
+    failed = repo.get_or_create(spec(pack=3, bot="GoodBot"))
+    repo.mark_failed(failed.id, "boom")
+    other_channel = repo.get_or_create(PackSpec("undernet", "#Other", "GoodBot", 4, "A - T.epub", "A", "T"))
+    repo.mark_completed(other_channel.id, tmp_path / "c.epub")
+    bad = repo.get_or_create(spec(pack=5, bot="BadBot"))
+    repo.mark_failed(bad.id, "no offer")
+    pending = repo.get_or_create(spec(pack=6, bot="PendingBot"))
+    repo.mark_downloading(pending.id)
+    untouched = repo.get_or_create(spec(pack=7, bot="FreshBot"))
+    assert untouched.status == "pending"
+    assert repo.user_scores() == {("undernet", "goodbot"): 2, ("undernet", "badbot"): -1}
+    repo.close()
+
+
+def test_user_scores_keeps_networks_separate(tmp_path):
+    repo = PackRepository(tmp_path / "db.sqlite")
+    repo.initialize()
+    a = repo.get_or_create(spec(pack=1, bot="BotX"))
+    repo.mark_completed(a.id, tmp_path / "a.epub")
+    b = repo.get_or_create(PackSpec("irchighway", "#ebooks", "BotX", 1, "A - T.epub", "A", "T"))
+    repo.mark_failed(b.id, "boom")
+    assert repo.user_scores() == {("undernet", "botx"): 1, ("irchighway", "botx"): -1}
+    repo.close()
+
+
+def test_user_scores_counts_reopened_completed_pack_only_as_success(tmp_path):
+    repo = PackRepository(tmp_path / "db.sqlite")
+    repo.initialize()
+    rec = repo.get_or_create(spec(pack=1, bot="BotY"))
+    repo.mark_failed(rec.id, "timeout")
+    reopened = repo.get_or_create(spec(pack=1, bot="BotY"))
+    repo.mark_completed(reopened.id, tmp_path / "a.epub")
+    assert repo.user_scores() == {("undernet", "boty"): 1}
+    repo.close()

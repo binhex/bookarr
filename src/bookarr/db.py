@@ -4,15 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from sqlalchemy import Engine, create_engine, select, update
+from sqlalchemy import Engine, case, create_engine, func, select, update
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session, sessionmaker
 
 from bookarr.models import Base, PackRecord
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
 
@@ -123,7 +124,9 @@ class PackRepository:
             session.commit()
 
     def mark_failed(self, record_id: int, error: str, *, preserve_completed: bool = False) -> None:
-        """Mark a pack as failed and record the error unless preserving a completed record."""
+        """Mark a pack as failed and record the error, keeping a completed record's status when
+        ``preserve_completed`` is set.
+        """
         with self._session_factory() as session:
             record = self._get_record(session, record_id)
             if preserve_completed and record.status == "completed":
@@ -156,6 +159,19 @@ class PackRepository:
         with self._session_factory() as session:
             records = session.scalars(select(PackRecord).where(PackRecord.status == "pending").order_by(PackRecord.id))
             return list(records)
+
+    def user_scores(self) -> dict[tuple[str, str], int]:
+        """Return completed-minus-failed pack counts keyed by (network, stored bot)."""
+        completed = func.sum(case((PackRecord.status == "completed", 1), else_=0))
+        failed = func.sum(case((PackRecord.status == "failed", 1), else_=0))
+        statement = (
+            select(PackRecord.network, PackRecord.bot, (completed - failed).label("score"))
+            .where(PackRecord.status.in_(("completed", "failed")))
+            .group_by(PackRecord.network, PackRecord.bot)
+        )
+        with self._session_factory() as session:
+            rows: Iterable[tuple[object, object, object]] = session.execute(statement)
+            return {(cast("str", network), cast("str", bot)): cast("int", score) for network, bot, score in rows}
 
     def close(self) -> None:
         """Dispose of the database engine."""

@@ -400,7 +400,7 @@ def test_ensure_default_config_writes_full_plain_defaults(tmp_path):
         set(channel) == {"name", "network", "search_command", "search_bot", "result_pattern"}
         for channel in raw["irc"]["channels"]
     )
-    assert raw["search"] == {"output_dir": "downloads"}
+    assert raw["search"] == {"output_dir": "downloads", "prioritize_good_users": True}
     assert raw["wait"] == {
         "search_seconds": 10.0,
         "download_seconds": 10.0,
@@ -527,3 +527,22 @@ def test_nick_override_precedence_and_validation(tmp_path):
     for bad in ("", "   ", "bad/name", "a" * 31, "-leading", "bad\nnick", "b\u00f6okarr"):
         with pytest.raises(ConfigError):
             load_config(None, project_root=tmp_path, overrides=ConfigOverrides(nick=bad))
+
+
+def test_search_prioritize_good_users_defaults_true(tmp_path):
+    cfg = load_config(None, project_root=tmp_path)
+    assert cfg.search.prioritize_good_users is True
+
+
+def test_search_prioritize_good_users_can_be_disabled(tmp_path):
+    (tmp_path / "bookarr.yaml").write_text("search:\n  prioritize_good_users: false\n", encoding="utf-8")
+    cfg = load_config(str(tmp_path / "bookarr.yaml"), project_root=tmp_path)
+    assert cfg.search.prioritize_good_users is False
+
+
+@pytest.mark.parametrize("bad", ['"yes"', "1", "null"])
+def test_search_prioritize_good_users_rejects_non_boolean(tmp_path, bad):
+    path = tmp_path / "bad.yaml"
+    path.write_text(f"search:\n  prioritize_good_users: {bad}\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="search.prioritize_good_users must be a boolean"):
+        load_config(str(path), project_root=tmp_path)

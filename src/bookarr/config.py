@@ -49,7 +49,7 @@ _DEFAULTS: dict[str, Any] = {
             },
         ],
     },
-    "search": {"output_dir": "downloads"},
+    "search": {"output_dir": "downloads", "prioritize_good_users": True},
     "wait": {
         "search_seconds": 10.0,
         "download_seconds": 10.0,
@@ -104,9 +104,10 @@ class IrcConfig:
 
 @dataclass(frozen=True)
 class SearchConfig:
-    """Search mode output settings."""
+    """Search mode output and candidate-ranking settings."""
 
     output_dir: Path
+    prioritize_good_users: bool = True
 
 
 @dataclass(frozen=True)
@@ -539,9 +540,10 @@ def _parse_irc(value: Any) -> IrcConfig:
 
 def _parse_search(value: Any, project_root: Path) -> SearchConfig:
     section = _as_mapping(value, "search")
-    _check_keys(section, {"output_dir"}, "search")
+    _check_keys(section, {"output_dir", "prioritize_good_users"}, "search")
     output_dir = _resolve_path(section.get("output_dir"), "search.output_dir", project_root)
-    return SearchConfig(output_dir=output_dir)
+    prioritize = _as_bool(section.get("prioritize_good_users", True), "search.prioritize_good_users")
+    return SearchConfig(output_dir=output_dir, prioritize_good_users=prioritize)
 
 
 def _parse_wait(value: Any) -> WaitConfig:

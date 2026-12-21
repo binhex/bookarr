@@ -935,7 +935,8 @@ def run_search(
             candidates = _collect_candidates(config, query, irc, pacer, states, clock, summary)
             summary.candidates += len(candidates)
             summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
-            groups = build_candidate_groups(query, candidates, owned_books)
+            scores = repository.user_scores() if config.search.prioritize_good_users else None
+            groups = build_candidate_groups(query, candidates, owned_books, user_scores=scores)
             _execute_groups(
                 config,
                 groups,
@@ -988,7 +989,8 @@ def _process_backlog_author(
     candidates = _collect_candidates(config, query, irc, pacer, states, clock, summary)
     summary.candidates += len(candidates)
     summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
-    groups = build_candidate_groups(query, candidates, owned_books)
+    scores = repository.user_scores() if config.search.prioritize_good_users else None
+    groups = build_candidate_groups(query, candidates, owned_books, user_scores=scores)
     fallback_folder = library_path / sanitize_filename(_display_component(author))
     author_dir = index.author_folders.get(normalize_text(author), fallback_folder)
     _execute_groups(

@@ -2,6 +2,7 @@
 
 import io
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -2269,3 +2270,255 @@ def test_run_search_accepts_plain_text_at_exact_size_cap(tmp_path, monkeypatch):
 
     summary = _run_archive_case(tmp_path, monkeypatch, fake_download_offer, "SearchBot_results_for_Title.txt")
     assert summary.candidates == 1 and summary.failed_searches == 0
+
+
+def seed_score(repo: PackRepository, *, bot: str, pack_number: int, completed: bool, tmp_path: Path) -> None:
+    rec = repo.get_or_create(PackSpec("undernet", "#Bookz", bot, pack_number, "Seed - Seed.epub", "Seed", "Seed"))
+    if completed:
+        repo.mark_completed(rec.id, tmp_path / f"seed-{pack_number}.epub")
+    else:
+        repo.mark_failed(rec.id, "seed failure")
+
+
+def test_run_search_tries_known_good_user_before_earlier_neutral(tmp_path):
+    cfg = make_config(tmp_path)
+    repo = PackRepository(cfg.database.path)
+    repo.initialize()
+    seed_score(repo, bot="Good", pack_number=901, completed=True, tmp_path=tmp_path)
+    seed_score(repo, bot="Bad", pack_number=902, completed=False, tmp_path=tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(IrcMessage(network, "Neutral", target, "xdcc #101 Author - Title.epub"))
+            irc.events.append(IrcMessage(network, "Bad", target, "xdcc #102 Author - Title.epub"))
+            irc.events.append(IrcMessage(network, "Good", target, "xdcc #103 Author - Title.epub"))
+        elif text == "xdcc send #103":
+            irc.events.append(IrcMessage(network, "Good", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    requested = [t for _, _, t in irc.sent if t.startswith("xdcc send")]
+    assert requested == ["xdcc send #103"]
+    assert summary.downloaded == 1
+
+
+def test_run_search_respects_prioritize_good_users_false(tmp_path):
+    cfg = make_config(tmp_path, "search:\n  prioritize_good_users: false\n")
+    repo = PackRepository(cfg.database.path)
+    repo.initialize()
+    seed_score(repo, bot="Good", pack_number=901, completed=True, tmp_path=tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(IrcMessage(network, "Neutral", target, "xdcc #101 Author - Title.epub"))
+            irc.events.append(IrcMessage(network, "Good", target, "xdcc #102 Author - Title.epub"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "Neutral", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert [t for _, _, t in irc.sent if t.startswith("xdcc send")] == ["xdcc send #101"]
+    assert summary.downloaded == 1
+
+
+def test_run_search_falls_back_to_known_bad_user_after_neutral_fails(tmp_path):
+    cfg = make_config(tmp_path)
+    repo = PackRepository(cfg.database.path)
+    repo.initialize()
+    seed_score(repo, bot="Bad", pack_number=901, completed=False, tmp_path=tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(IrcMessage(network, "Bad", target, "xdcc #101 Author - Title.epub"))
+            irc.events.append(IrcMessage(network, "Neutral", target, "xdcc #102 Author - Title.epub"))
+        elif text == "xdcc send #102":
+            irc.events.append(IrcMessage(network, "Neutral", target, "no dcc here"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "Bad", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert [t for _, _, t in irc.sent if t.startswith("xdcc send")] == ["xdcc send #102", "xdcc send #101"]
+    assert summary.downloaded == 1 and summary.failed_packs == 1
+
+
+def test_run_backlog_tries_known_good_user_before_earlier_neutral(tmp_path):
+    cfg = make_config(tmp_path)
+    library = tmp_path / "lib"
+    (library / "Author").mkdir(parents=True)
+    (library / "Author" / "Owned.epub").write_bytes(b"corrupt")
+    repo = PackRepository(cfg.database.path)
+    repo.initialize()
+    seed_score(repo, bot="Good", pack_number=901, completed=True, tmp_path=tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Author":
+            irc.events.append(IrcMessage(network, "Neutral", target, "xdcc #101 Author - Title.epub"))
+            irc.events.append(IrcMessage(network, "Good", target, "xdcc #102 Author - Title.epub"))
+        elif text == "xdcc send #102":
+            irc.events.append(IrcMessage(network, "Good", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    def read_meta(path):
+        return ("Author", "Owned") if path.name == "Owned.epub" else ("Meta Author", "Meta Title")
+
+    summary = run_backlog(
+        cfg,
+        [library],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert [t for _, _, t in irc.sent if t.startswith("xdcc send")] == ["xdcc send #102"]
+    assert summary.downloaded == 1
+
+
+def test_run_backlog_respects_prioritize_good_users_false(tmp_path):
+    cfg = make_config(tmp_path, "search:\n  prioritize_good_users: false\n")
+    library = tmp_path / "lib"
+    (library / "Author").mkdir(parents=True)
+    (library / "Author" / "Owned.epub").write_bytes(b"corrupt")
+    repo = PackRepository(cfg.database.path)
+    repo.initialize()
+    seed_score(repo, bot="Good", pack_number=901, completed=True, tmp_path=tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Author":
+            irc.events.append(IrcMessage(network, "Neutral", target, "xdcc #101 Author - Title.epub"))
+            irc.events.append(IrcMessage(network, "Good", target, "xdcc #102 Author - Title.epub"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "Neutral", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    def read_meta(path):
+        return ("Author", "Owned") if path.name == "Owned.epub" else ("Meta Author", "Meta Title")
+
+    summary = run_backlog(
+        cfg,
+        [library],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert [t for _, _, t in irc.sent if t.startswith("xdcc send")] == ["xdcc send #101"]
+    assert summary.downloaded == 1
+
+
+def test_run_search_refreshes_scores_between_queries(tmp_path):
+    cfg = make_config(tmp_path)
+    repo = PackRepository(cfg.database.path)
+    repo.initialize()
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search First":
+            irc.events.append(IrcMessage(network, "Promote", target, "xdcc #201 Author - First.epub"))
+        elif text == "xdcc send #201":
+            irc.events.append(IrcMessage(network, "Promote", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+        elif text == "@search Second":
+            irc.events.append(IrcMessage(network, "Neutral", target, "xdcc #101 Author - Second.epub"))
+            irc.events.append(IrcMessage(network, "Promote", target, "xdcc #102 Author - Second.epub"))
+        elif text == "xdcc send #102":
+            irc.events.append(IrcMessage(network, "Promote", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    metas = iter([("Author", "First"), ("Author", "Second")])
+    summary = run_search(
+        cfg,
+        [Query("title", "First"), Query("title", "Second")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda path: next(metas),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    requested = [t for _, _, t in irc.sent if t.startswith("xdcc send")]
+    assert requested == ["xdcc send #201", "xdcc send #102"]
+    assert summary.downloaded == 2

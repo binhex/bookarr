@@ -19,7 +19,7 @@ from bookarr.normalize import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from typing import Literal
 
     from bookarr.config import ChannelConfig
@@ -84,7 +84,11 @@ class Candidate:
 
 @dataclass(frozen=True)
 class CandidateGroup:
-    """Candidates sharing one normalized title, in arrival order."""
+    """Candidates sharing one normalized title.
+
+    When user scores are supplied, candidates are ordered good, neutral, then bad by score class;
+    otherwise arrival order is preserved.
+    """
 
     title_key: str
     candidates: tuple[Candidate, ...]
@@ -214,8 +218,15 @@ def build_candidate_groups(
     query: Query,
     candidates: Sequence[Candidate],
     owned_books: Sequence[OwnedBook],
+    *,
+    user_scores: Mapping[tuple[str, str], int] | None = None,
 ) -> list[CandidateGroup]:
-    """Filter matching, unowned candidates and group them by normalized title."""
+    """Filter matching, unowned candidates and group them by normalized title.
+
+    When user_scores is given (keyed by (network, casefolded bot)), each group's candidates are
+    stably ordered by user score class: good (score > 0), neutral (score == 0 or unknown), then
+    bad (score < 0); otherwise arrival order is preserved.
+    """
     grouped: dict[str, list[Candidate]] = {}
     seen: set[tuple[str, str, int]] = set()
     for candidate in candidates:
@@ -228,7 +239,14 @@ def build_candidate_groups(
             continue
         seen.add(identity)
         grouped.setdefault(normalize_text(candidate.title), []).append(candidate)
-    return [CandidateGroup(title_key, tuple(items)) for title_key, items in grouped.items()]
+
+    def class_key(candidate: Candidate) -> int:
+        if user_scores is None:
+            return 0
+        score = user_scores.get((candidate.network, candidate.bot.casefold()), 0)
+        return 0 if score > 0 else 2 if score < 0 else 1
+
+    return [CandidateGroup(title_key, tuple(sorted(items, key=class_key))) for title_key, items in grouped.items()]
 
 
 def _is_valid_bot(value: str) -> bool:
