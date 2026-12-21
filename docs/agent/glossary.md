@@ -79,3 +79,16 @@ _Avoid_: trusted user, preferred user
 A pack user whose reliability score is less than zero. A pack user with a score of zero is neither
 known good nor known bad.
 _Avoid_: bad actor, blocked user
+
+## Download formats
+
+**Format list**:
+The ordered list of allowed formats that a download may use, configured as `download.formats` and
+overridden by the global `--format` option. The built-in default is `[epub]`, so by default only
+epub files are downloaded.
+_Avoid_: whitelist, format preference, extension filter
+
+**Allowed format**:
+A supported e-book extension named in the format list. A candidate whose filename extension is not
+an allowed format is never downloaded, with no fallback to another format.
+_Avoid_: permitted type, accepted extension, format mask
