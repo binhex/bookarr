@@ -7,6 +7,7 @@ import pytest
 from bookarr.library import OwnedBook, is_owned, parse_filename_metadata
 from bookarr.normalize import (
     SUPPORTED_EXTENSIONS,
+    candidate_format,
     is_normalized_match,
     normalize_text,
     sanitize_filename,
@@ -22,6 +23,14 @@ def test_supported_extensions():
     assert expected == SUPPORTED_EXTENSIONS
     assert strip_supported_extension("Book.EPUB") == "Book"
     assert strip_supported_extension("Book.txt") == "Book.txt"
+
+
+def test_candidate_format_returns_lowercase_dotted_suffix():
+    assert candidate_format("Author - Title.EPUB") == ".epub"
+    assert candidate_format("Author - Title.mobi") == ".mobi"
+    assert candidate_format("Author - Title") == ""
+    assert candidate_format(".epub") == ""
+    assert candidate_format("Author - Title.epub.txt") == ".txt"
 
 
 def test_normalize_text_rules():

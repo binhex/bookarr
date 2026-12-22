@@ -109,7 +109,8 @@ the built-in default mapping when the target is absent:
   ending with a newline. The file must round-trip through `load_config` to an `AppConfig` equal to
   the built-in defaults. All sections/keys are present, including `irc.nick: bookarr`,
   `irc.realname`, `irc.allow_private_dcc`, both default networks and channels with all per-channel
-  fields, `search`, all five `wait` values, all four `retry` values, `logging`, and `database`.
+  fields, `search`, `download` (`formats: [epub]`), all five `wait` values, all four `retry` values,
+  `logging`, and `database`.
 - On any filesystem error (parent creation, permission, target is a directory, write failure),
   remove any partial regular file created by this attempt and raise `ConfigError`; the CLI reports
   it and exits 1 before repository, scheduler or IRC work.
@@ -144,6 +145,9 @@ irc:
 search:
   output_dir: downloads
   prioritize_good_users: true
+download:
+  formats:
+    - epub
 wait:
   search_seconds: 10.0
   download_seconds: 10.0

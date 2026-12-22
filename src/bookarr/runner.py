@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import lzma
+import re
 import tempfile
 import time
 import zipfile
@@ -20,7 +21,13 @@ from bookarr.events import IrcMessage
 from bookarr.library import OwnedBook, is_owned, read_metadata, read_metadata_creators, scan_library
 from bookarr.normalize import SUPPORTED_EXTENSIONS, normalize_text, sanitize_filename
 from bookarr.queue import RequestClass, RequestPacer
-from bookarr.search import ChannelSearchState, Query, build_candidate_groups, parse_search_results_text
+from bookarr.search import (
+    ChannelSearchState,
+    Query,
+    build_candidate_groups,
+    filter_allowed_formats,
+    parse_search_results_text,
+)
 from bookarr.xdcc import (
     DccOffer,
     NoDccOfferError,
@@ -76,16 +83,58 @@ class PackResult:
 
 Downloader = Callable[[DccOffer, Path, float], Path]
 MetadataReader = Callable[[Path], tuple[str | None, str | None]]
+
+
+class OfferFormatError(XdccError):
+    """Raised when a DCC offer's filename is not an allowed download format."""
+
+
 _MAX_SEARCH_ARCHIVE_BYTES = 5 * 1024 * 1024
 _MAX_SEARCH_RESULTS_BYTES = 1 * 1024 * 1024
 _MAX_SEARCH_ARCHIVE_MEMBERS = 20
 
 
+def _strip_offer_annotations(name: str) -> tuple[str, str]:
+    """Strip trailing bracketed annotations and punctuation; return (name, annotated format)."""
+    annotated = ""
+    name = name.strip("'\"")
+    while True:
+        name = name.rstrip(" .!_*?,:;'\"-")
+        match = re.search(r"\s*[\(\[][^\(\)\[\]]*[\)\]]\s*$", name)
+        if match is None:
+            return name.rstrip(")]}"), annotated
+        if not annotated:
+            for token in re.findall(r"[A-Za-z0-9]+", match.group(0)):
+                suffix = f".{token.lower()}"
+                if suffix in SUPPORTED_EXTENSIONS:
+                    annotated = suffix
+                    break
+        name = name[: match.start()]
+
+
+def _offer_extension(offer_filename: str, candidate_filename: str) -> str:
+    """Return the offer's extension-shaped suffix, or "" for extensionless offers."""
+    name, annotated = _strip_offer_annotations(Path(offer_filename).name)
+    dot = name.rfind(".")
+    if dot == -1:
+        return annotated
+    tail = name[dot + 1 :]
+    if not tail or tail[0].isspace():
+        return annotated
+    suffix = f".{tail.split()[0].lower()}"
+    if name.casefold() == Path(candidate_filename).stem.casefold() and suffix not in SUPPORTED_EXTENSIONS:
+        return annotated
+    return suffix
+
+
 def _safe_extension(*filenames: str) -> str:
     for filename in filenames:
-        suffix = Path(filename).suffix.lower()
+        name, annotated = _strip_offer_annotations(Path(filename).name)
+        suffix = Path(name).suffix.lower()
         if suffix in SUPPORTED_EXTENSIONS:
             return suffix
+        if annotated:
+            return annotated
     return ""
 
 
@@ -314,6 +363,9 @@ def _attempt_pack(
     offer = _wait_for_offer(irc, candidate, config.wait.dcc_offer_seconds, clock)
     if offer is None:
         raise NoDccOfferError("no DCC offer received")
+    offer_extension = _offer_extension(offer.filename, candidate.filename)
+    if offer_extension and offer_extension not in config.download.formats:
+        raise OfferFormatError(f"DCC offer {offer.filename!r} is not an allowed download format")
     temp = _fetch_download(candidate, offer, config, destination_dir, downloader)
     try:
         destination, kept_existing, resolved_author, resolved_title, resolved_authors = _place_download(
@@ -371,10 +423,12 @@ def download_candidate(
 ) -> PackResult:
     """Request, download and place one candidate pack, retrying failures with backoff except missing DCC offers.
 
-    Completed records are skipped only when their recorded destination exists under the current
-    target root and their recorded filename matches the candidate, so each library path keeps
-    independent owned books. A failed filename-changed replacement preserves the previous
-    completed row.
+    Missing DCC offers and DCC offers whose filename carries an extension-shaped suffix that is not
+    an allowed download format are not retried; other failures retry with backoff. Completed records
+    are skipped only when their recorded destination
+    exists under the current target root and their recorded filename matches the candidate, so each
+    library path keeps independent owned books. A failed filename-changed replacement preserves the
+    previous completed row.
     """
     record = repository.get_or_create(
         PackSpec(
@@ -411,7 +465,7 @@ def download_candidate(
                 clock=clock,
                 preserve_completed=preserve_completed,
             )
-        except NoDccOfferError as exc:
+        except (NoDccOfferError, OfferFormatError) as exc:
             last_error = str(exc)
             repository.mark_failed(record.id, last_error, preserve_completed=preserve_completed)
             break
@@ -935,8 +989,11 @@ def run_search(
             candidates = _collect_candidates(config, query, irc, pacer, states, clock, summary)
             summary.candidates += len(candidates)
             summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
+            candidates = filter_allowed_formats(candidates, config.download.formats)
             scores = repository.user_scores() if config.search.prioritize_good_users else None
-            groups = build_candidate_groups(query, candidates, owned_books, user_scores=scores)
+            groups = build_candidate_groups(
+                query, candidates, owned_books, user_scores=scores, allowed_formats=config.download.formats
+            )
             _execute_groups(
                 config,
                 groups,
@@ -989,8 +1046,11 @@ def _process_backlog_author(
     candidates = _collect_candidates(config, query, irc, pacer, states, clock, summary)
     summary.candidates += len(candidates)
     summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
+    candidates = filter_allowed_formats(candidates, config.download.formats)
     scores = repository.user_scores() if config.search.prioritize_good_users else None
-    groups = build_candidate_groups(query, candidates, owned_books, user_scores=scores)
+    groups = build_candidate_groups(
+        query, candidates, owned_books, user_scores=scores, allowed_formats=config.download.formats
+    )
     fallback_folder = library_path / sanitize_filename(_display_component(author))
     author_dir = index.author_folders.get(normalize_text(author), fallback_folder)
     _execute_groups(

@@ -387,7 +387,8 @@ def test_ensure_default_config_writes_full_plain_defaults(tmp_path):
     assert text.endswith("\n")
     assert not any(line.lstrip().startswith("#") for line in text.splitlines())
     raw = yaml.safe_load(text)
-    assert list(raw) == ["irc", "search", "wait", "retry", "logging", "database"]
+    assert list(raw) == ["irc", "search", "download", "wait", "retry", "logging", "database"]
+    assert raw["download"] == {"formats": ["epub"]}
     assert raw["irc"]["nick"] == "bookarr"
     assert raw["irc"]["realname"] == "Bookarr"
     assert raw["irc"]["allow_private_dcc"] is False
@@ -546,3 +547,78 @@ def test_search_prioritize_good_users_rejects_non_boolean(tmp_path, bad):
     path.write_text(f"search:\n  prioritize_good_users: {bad}\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="search.prioritize_good_users must be a boolean"):
         load_config(str(path), project_root=tmp_path)
+
+
+def test_download_formats_defaults_to_epub(tmp_path):
+    cfg = load_config(None, project_root=tmp_path)
+    assert cfg.download.formats == (".epub",)
+
+
+def test_download_formats_normalises_and_dedupes_preserving_order(tmp_path):
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "bookarr.yaml").write_text(
+        "download:\n  formats:\n    - EPUB\n    - .mobi\n    - epub\n    - azw3\n    - mobi\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(None, project_root=tmp_path)
+    assert cfg.download.formats == (".epub", ".mobi", ".azw3")
+
+
+@pytest.mark.parametrize(
+    "yaml_text",
+    [
+        "download:\n  formats: epub\n",
+        "download:\n  formats: []\n",
+        "download:\n  formats:\n    - ''\n",
+        "download:\n  formats:\n    - '   '\n",
+        "download:\n  formats:\n    - .\n",
+        "download:\n  formats:\n    - txt\n",
+        "download:\n  formats:\n    - 5\n",
+        "download:\n  formats:\n    - true\n",
+        'download:\n  formats:\n    - "ep\\nub"\n',
+        "download:\n  formats: null\n",
+        "download:\n  extra: 1\n",
+        "download: epub\n",
+    ],
+)
+def test_download_formats_rejects_invalid_values(tmp_path, yaml_text):
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "bookarr.yaml").write_text(yaml_text, encoding="utf-8")
+    with pytest.raises(ConfigError, match="download"):
+        load_config(None, project_root=tmp_path)
+
+
+def test_download_formats_unknown_value_lists_allowed(tmp_path):
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "bookarr.yaml").write_text("download:\n  formats:\n    - txt\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="download.formats must be one of: azw, azw3, epub, mobi, pdf"):
+        load_config(None, project_root=tmp_path)
+
+
+def test_format_override_replaces_config_list(tmp_path):
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "bookarr.yaml").write_text("download:\n  formats:\n    - mobi\n", encoding="utf-8")
+    cfg = load_config(None, project_root=tmp_path, overrides=ConfigOverrides(formats="epub,azw3"))
+    assert cfg.download.formats == (".epub", ".azw3")
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "epub,,mobi", "epub,", ",epub", "."])
+def test_format_override_malformed_reports_format_option(tmp_path, bad):
+    with pytest.raises(ConfigError, match="^--format must be a non-empty comma-separated list of formats$"):
+        load_config(None, project_root=tmp_path, overrides=ConfigOverrides(formats=bad))
+
+
+@pytest.mark.parametrize("bad", ["ep\nub", "epub\n", "\tepub"])
+def test_format_override_rejects_control_characters(tmp_path, bad):
+    with pytest.raises(ConfigError, match="--format must not contain control characters"):
+        load_config(None, project_root=tmp_path, overrides=ConfigOverrides(formats=bad))
+
+
+def test_format_override_unknown_value_names_option(tmp_path):
+    with pytest.raises(ConfigError, match="--format must be one of: azw, azw3, epub, mobi, pdf"):
+        load_config(None, project_root=tmp_path, overrides=ConfigOverrides(formats="epub,txt"))
+
+
+def test_format_override_rejects_non_string(tmp_path):
+    with pytest.raises(ConfigError, match="--format must be a string"):
+        load_config(None, project_root=tmp_path, overrides=ConfigOverrides(formats=5))  # type: ignore[arg-type]

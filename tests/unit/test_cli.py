@@ -550,3 +550,43 @@ def test_unavailable_network_failure_exits_2(tmp_path, monkeypatch, isolated_pro
     monkeypatch.setattr("bookarr.cli.run_search", lambda *a, **k: RunSummary(unavailable_networks=1))
     result = CliRunner().invoke(cli, base_opts(tmp_path) + ["search", "--title", "T"])
     assert result.exit_code == 2
+
+
+def test_format_option_overrides_config_and_help_lists_it(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        captured["config"] = config
+        return RunSummary(queries=len(queries), downloaded=1)
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    configs = tmp_path / "project" / "configs"
+    configs.mkdir(parents=True)
+    (configs / "bookarr.yaml").write_text("download:\n  formats:\n    - mobi\n", encoding="utf-8")
+    runner = CliRunner()
+    assert "--format" in runner.invoke(cli, ["--help"]).output
+    result = runner.invoke(cli, base_opts(tmp_path) + ["--format", "epub,azw3", "search", "--title", "T"])
+    assert result.exit_code == 0
+    assert captured["config"].download.formats == (".epub", ".azw3")
+
+
+def test_format_option_rejects_empty_and_unknown_values(tmp_path):
+    runner = CliRunner()
+    for bad in ["", "epub,,mobi", "txt"]:
+        result = runner.invoke(cli, base_opts(tmp_path) + ["--format", bad, "search", "--title", "T"])
+        assert result.exit_code == 1
+        assert "--format" in result.output
+
+
+def test_search_with_format_generates_default_bookarr(tmp_path, monkeypatch, isolated_project_root):
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        captured["formats"] = config.download.formats
+        return RunSummary(queries=1)
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    result = CliRunner().invoke(cli, base_opts(tmp_path) + ["--format", "mobi", "search", "--title", "T"])
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    assert result.exit_code == 0 and captured["formats"] == (".mobi",)
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["download"] == {"formats": ["epub"]}

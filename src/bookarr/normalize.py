@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from pathlib import Path
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".epub", ".mobi", ".azw", ".azw3", ".pdf"})
 
@@ -25,6 +26,11 @@ _SERIES_TITLE_ONLY = re.compile(r"^(?P<prefix>.+?)\s+-\s+\[[^\[\]]+\](?:\s+-\s+\
 _BY_AUTHOR = re.compile(r"^(?P<title>.+)\s+by\s+(?P<author>.+)$", re.IGNORECASE)
 _BY_AUTHOR_STOPWORDS = frozenset({"a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "from", "and", "or"})
 _AUTHOR_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
+
+
+def candidate_format(filename: str) -> str:
+    """Return the lowercase dotted extension of a candidate filename."""
+    return Path(filename).suffix.lower()
 
 
 def strip_supported_extension(filename: str) -> str:

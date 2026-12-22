@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING
 import yaml
 from apscheduler.triggers.cron import CronTrigger
 
+from bookarr.normalize import SUPPORTED_EXTENSIONS
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from typing import Any
@@ -50,6 +52,7 @@ _DEFAULTS: dict[str, Any] = {
         ],
     },
     "search": {"output_dir": "downloads", "prioritize_good_users": True},
+    "download": {"formats": ["epub"]},
     "wait": {
         "search_seconds": 10.0,
         "download_seconds": 10.0,
@@ -111,6 +114,13 @@ class SearchConfig:
 
 
 @dataclass(frozen=True)
+class DownloadConfig:
+    """Format list of Allowed format extensions in lowercase dotted form."""
+
+    formats: tuple[str, ...] = (".epub",)
+
+
+@dataclass(frozen=True)
 class WaitConfig:
     """Wait and timeout settings in seconds."""
 
@@ -152,6 +162,7 @@ class AppConfig:
 
     irc: IrcConfig
     search: SearchConfig
+    download: DownloadConfig
     wait: WaitConfig
     retry: RetryConfig
     logging: LoggingConfig
@@ -172,6 +183,7 @@ class ConfigOverrides:
     servers: str | None = None
     channels: str | None = None
     nick: str | None = None
+    formats: str | None = None
 
 
 def resolve_config_path(config_path: str | None, *, project_root: Path) -> Path:
@@ -546,6 +558,44 @@ def _parse_search(value: Any, project_root: Path) -> SearchConfig:
     return SearchConfig(output_dir=output_dir, prioritize_good_users=prioritize)
 
 
+def normalise_format(value: Any, name: str) -> str:
+    """Return one Allowed format as a lowercase dotted extension."""
+    if not isinstance(value, str):
+        raise ConfigError(f"{name} must be a string")
+    reject_controls(value, name)
+    text = value.strip().lower()
+    if text.startswith("."):
+        text = text[1:]
+    if not text:
+        raise ConfigError(f"{name} must not be empty")
+    extension = f".{text}"
+    if extension not in SUPPORTED_EXTENSIONS:
+        allowed = ", ".join(sorted(ext.lstrip(".") for ext in SUPPORTED_EXTENSIONS))
+        raise ConfigError(f"{name} must be one of: {allowed}")
+    return extension
+
+
+def normalise_formats(values: Any, name: str) -> tuple[str, ...]:
+    """Validate a Format list and return its Allowed formats, deduped in order."""
+    if not isinstance(values, (list, tuple)):
+        raise ConfigError(f"{name} must be a list of formats")
+    if not values:
+        raise ConfigError(f"{name} must not be empty")
+    formats: list[str] = []
+    for value in values:
+        extension = normalise_format(value, name)
+        if extension not in formats:
+            formats.append(extension)
+    return tuple(formats)
+
+
+def _parse_download(value: Any) -> DownloadConfig:
+    section = _as_mapping(value, "download")
+    _check_keys(section, {"formats"}, "download")
+    raw = section.get("formats", _DEFAULTS["download"]["formats"])
+    return DownloadConfig(formats=normalise_formats(raw, "download.formats"))
+
+
 def _parse_wait(value: Any) -> WaitConfig:
     section = _as_mapping(value, "wait")
     keys = ("search_seconds", "download_seconds", "search_reply_seconds", "dcc_offer_seconds", "dcc_idle_seconds")
@@ -589,10 +639,11 @@ def _parse_database(value: Any, project_root: Path) -> DatabaseConfig:
 
 
 def _parse_config(merged: Mapping[str, Any], project_root: Path) -> AppConfig:
-    _check_keys(merged, {"irc", "search", "wait", "retry", "logging", "database"}, "config")
+    _check_keys(merged, {"irc", "search", "download", "wait", "retry", "logging", "database"}, "config")
     return AppConfig(
         irc=_parse_irc(merged.get("irc")),
         search=_parse_search(merged.get("search"), project_root),
+        download=_parse_download(merged.get("download")),
         wait=_parse_wait(merged.get("wait")),
         retry=_parse_retry(merged.get("retry")),
         logging=_parse_logging(merged.get("logging"), project_root),
@@ -745,6 +796,21 @@ def _override_irc(cfg: AppConfig, overrides: ConfigOverrides) -> IrcConfig:
     )
 
 
+def _override_download(cfg: AppConfig, overrides: ConfigOverrides) -> DownloadConfig:
+    if overrides.formats is None:
+        return cfg.download
+    if not isinstance(overrides.formats, str):
+        raise ConfigError("--format must be a string")
+    reject_controls(overrides.formats, "--format")
+    try:
+        entries = parse_csv_list(overrides.formats)
+    except ConfigError as exc:
+        raise ConfigError("--format must be a non-empty comma-separated list of formats") from exc
+    if any(entry.strip(".") == "" for entry in entries):
+        raise ConfigError("--format must be a non-empty comma-separated list of formats")
+    return replace(cfg.download, formats=normalise_formats(entries, "--format"))
+
+
 def _override_wait(cfg: AppConfig, overrides: ConfigOverrides) -> WaitConfig:
     search_seconds = cfg.wait.search_seconds
     if overrides.search_wait is not None:
@@ -785,6 +851,7 @@ def _apply_overrides(cfg: AppConfig, overrides: ConfigOverrides, project_root: P
     return AppConfig(
         irc=_override_irc(cfg, overrides),
         search=cfg.search,
+        download=_override_download(cfg, overrides),
         wait=_override_wait(cfg, overrides),
         retry=_override_retry(cfg, overrides),
         logging=_override_logging(cfg, overrides, project_root),

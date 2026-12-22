@@ -13,6 +13,7 @@ from bookarr.config import ConfigError, validate_nick
 from bookarr.library import is_owned
 from bookarr.normalize import (
     author_matches,
+    candidate_format,
     normalize_text,
     split_filename_stem,
     strip_supported_extension,
@@ -87,7 +88,8 @@ class CandidateGroup:
     """Candidates sharing one normalized title.
 
     When user scores are supplied, candidates are ordered good, neutral, then bad by score class;
-    otherwise arrival order is preserved.
+    when a Format list of Allowed format extensions is supplied, candidates are ordered by Format
+    list position after reliability class; otherwise arrival order is preserved.
     """
 
     title_key: str
@@ -214,18 +216,39 @@ def candidate_matches_query(candidate: Candidate, query: Query) -> bool:
     return normalize_text(candidate.title) == normalize_text(query.value)
 
 
+def filter_allowed_formats(candidates: Sequence[Candidate], formats: Sequence[str]) -> list[Candidate]:
+    """Return candidates whose format is in the Format list of Allowed format extensions, preserving input order."""
+    allowed = {fmt.lower() for fmt in formats}
+    kept: list[Candidate] = []
+    for candidate in candidates:
+        extension = candidate_format(candidate.filename)
+        if extension in allowed:
+            kept.append(candidate)
+            continue
+        logger.debug(
+            "dropping candidate with non-allowed format: bot={} filename={!r} format={!r}",
+            candidate.bot,
+            candidate.filename,
+            extension,
+        )
+    return kept
+
+
 def build_candidate_groups(
     query: Query,
     candidates: Sequence[Candidate],
     owned_books: Sequence[OwnedBook],
     *,
     user_scores: Mapping[tuple[str, str], int] | None = None,
+    allowed_formats: Sequence[str] | None = None,
 ) -> list[CandidateGroup]:
     """Filter matching, unowned candidates and group them by normalized title.
 
     When user_scores is given (keyed by (network, casefolded bot)), each group's candidates are
     stably ordered by user score class: good (score > 0), neutral (score == 0 or unknown), then
-    bad (score < 0); otherwise arrival order is preserved.
+    bad (score < 0). When allowed_formats is given, candidates are then ordered by position in the
+    Format list of Allowed format extensions, with unlisted formats using index 0. Equal keys keep
+    arrival order.
     """
     grouped: dict[str, list[Candidate]] = {}
     seen: set[tuple[str, str, int]] = set()
@@ -240,11 +263,15 @@ def build_candidate_groups(
         seen.add(identity)
         grouped.setdefault(normalize_text(candidate.title), []).append(candidate)
 
-    def class_key(candidate: Candidate) -> int:
+    format_order = {fmt.lower(): index for index, fmt in reversed(list(enumerate(allowed_formats or ())))}
+
+    def class_key(candidate: Candidate) -> tuple[int, int]:
         if user_scores is None:
-            return 0
-        score = user_scores.get((candidate.network, candidate.bot.casefold()), 0)
-        return 0 if score > 0 else 2 if score < 0 else 1
+            reliability_class = 0
+        else:
+            score = user_scores.get((candidate.network, candidate.bot.casefold()), 0)
+            reliability_class = 0 if score > 0 else 2 if score < 0 else 1
+        return reliability_class, format_order.get(candidate_format(candidate.filename), 0)
 
     return [CandidateGroup(title_key, tuple(sorted(items, key=class_key))) for title_key, items in grouped.items()]
 
@@ -298,39 +325,83 @@ def _structural_quote_count(value: str, quote: str) -> int:
     )
 
 
-def _notice_query_openings(normalized: str) -> list[tuple[int, int]]:
-    candidates: list[tuple[int, int]] = []
-    skipped: set[tuple[int, int]] = set()
-    for phrase in _NOTICE_QUERY_PHRASES:
-        start = normalized.find(phrase)
-        while start != -1:
-            quote_start = start + len(phrase)
-            while quote_start < len(normalized) and (
-                normalized[quote_start].isspace() or normalized[quote_start] in ":-"
-            ):
-                quote_start += 1
-            separated = quote_start > start + len(phrase)
-            if separated and quote_start < len(normalized) and normalized[quote_start] in "\"'":
-                candidates.append((start, quote_start))
-                prefix = normalized[:start].rstrip()
-                if phrase == "searching for" and prefix and prefix[-1] in ".!?":
-                    skipped.add((start, quote_start))
-            start = normalized.find(phrase, start + 1)
-    candidates.sort()
-    kept: list[tuple[int, int]] = []
-    for start, quote_start in candidates:
-        nested = any(
-            previous_quote < start
-            and _structural_quote_count(normalized[previous_quote:start], normalized[previous_quote]) % 2 == 1
-            for previous_start, previous_quote in candidates
-            if previous_start < start
-        )
-        if not nested:
-            kept.append((start, quote_start))
+def _skip_notice_separators(normalized: str, offset: int) -> int:
+    while offset < len(normalized) and (normalized[offset].isspace() or normalized[offset] in ":-"):
+        offset += 1
+    return offset
+
+
+def _notice_phrase_openings(normalized: str, phrase: str) -> list[tuple[int, int]]:
+    openings: list[tuple[int, int]] = []
+    start = normalized.find(phrase)
+    while start != -1:
+        quote_start = _skip_notice_separators(normalized, start + len(phrase))
+        if quote_start > start + len(phrase) and quote_start < len(normalized) and normalized[quote_start] in "\"'":
+            openings.append((start, quote_start))
+        start = normalized.find(phrase, start + 1)
+    return openings
+
+
+def _notice_opening_is_nested(
+    normalized: str,
+    opening: tuple[int, int],
+    candidates: Sequence[tuple[int, int]],
+) -> bool:
+    start, _ = opening
+    return any(
+        previous_quote < start
+        and _structural_quote_count(normalized[previous_quote:start], normalized[previous_quote]) % 2 == 1
+        for previous_start, previous_quote in candidates
+        if previous_start < start
+    )
+
+
+def _notice_opening_is_sentenced(normalized: str, phrase: str, start: int) -> bool:
+    if phrase != "searching for":
+        return False
+    prefix = normalized[:start].rstrip()
+    return bool(prefix) and prefix[-1] in ".!?"
+
+
+def _notice_kept_openings(
+    normalized: str,
+    candidates: Sequence[tuple[int, int]],
+    skipped: set[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    kept = [opening for opening in candidates if not _notice_opening_is_nested(normalized, opening, candidates)]
     kept_unsentenced = [opening for opening in kept if opening not in skipped]
     if kept_unsentenced:
         return kept_unsentenced
     return kept
+
+
+def _notice_query_openings(normalized: str) -> list[tuple[int, int]]:
+    candidates: list[tuple[int, int]] = []
+    skipped: set[tuple[int, int]] = set()
+    for phrase in _NOTICE_QUERY_PHRASES:
+        for start, quote_start in _notice_phrase_openings(normalized, phrase):
+            candidates.append((start, quote_start))
+            if _notice_opening_is_sentenced(normalized, phrase, start):
+                skipped.add((start, quote_start))
+    candidates.sort()
+    return _notice_kept_openings(normalized, candidates, skipped)
+
+
+def _notice_quote_end_kind(normalized: str, quote: str, end: int) -> str | None:
+    """Return 'explicit', 'fallback' or None for a candidate closing quote at end."""
+    if end + 1 < len(normalized) and normalized[end + 1].isalnum():
+        return None
+    suffix = normalized[end + 1 :]
+    match = _NOTICE_QUOTE_CONTINUATION.match(suffix)
+    if match is not None:
+        tail = suffix[match.end() :]
+        before_terminator = tail.split(".", 1)[0].split("!", 1)[0].split("?", 1)[0]
+        if _structural_quote_count(before_terminator, quote) % 2 == 1:
+            return None
+        return "explicit"
+    if _NOTICE_QUOTE_END.match(suffix):
+        return "fallback"
+    return None
 
 
 def _notice_quoted_queries(normalized: str, quote_start: int) -> list[str]:
@@ -340,19 +411,11 @@ def _notice_quoted_queries(normalized: str, quote_start: int) -> list[str]:
     for end in range(quote_start + 1, len(normalized)):
         if normalized[end] != quote:
             continue
-        if end + 1 < len(normalized) and normalized[end + 1].isalnum():
-            continue
-        suffix = normalized[end + 1 :]
-        candidate = normalized[quote_start + 1 : end]
-        match = _NOTICE_QUOTE_CONTINUATION.match(suffix)
-        if match is not None:
-            tail = suffix[match.end() :]
-            before_terminator = tail.split(".", 1)[0].split("!", 1)[0].split("?", 1)[0]
-            if _structural_quote_count(before_terminator, quote) % 2 == 1:
-                continue
-            explicit.append(candidate)
-        elif _NOTICE_QUOTE_END.match(suffix):
-            fallback.append(candidate)
+        kind = _notice_quote_end_kind(normalized, quote, end)
+        if kind == "explicit":
+            explicit.append(normalized[quote_start + 1 : end])
+        elif kind == "fallback":
+            fallback.append(normalized[quote_start + 1 : end])
     if explicit:
         return explicit
     return fallback
@@ -444,7 +507,7 @@ class ChannelSearchState:
         self._private_search_bots.add(sender.casefold())
 
     def trusts_private_sender(self, sender: str) -> bool:
-        """Return whether sender is the configured or pinned default search bot."""
+        """Return whether sender is the configured search bot or a pinned default bot observed this query."""
         pinned = self._pinned_search_bot()
         if pinned is None or sender.casefold() != pinned.casefold():
             return False

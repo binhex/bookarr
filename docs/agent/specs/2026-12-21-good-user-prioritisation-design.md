@@ -4,6 +4,7 @@ Date: 2026-12-21
 Status: Draft for user review
 Related: [glossary](../glossary.md), [pack history ADR](../decisions/0003-pack-history-db.md),
 [original design](2026-12-19-bookarr-design.md)
+Amended by: [Download Format Filter Design](2026-12-21-download-format-filter-design.md)
 
 This spec adds pack-user download reliability ranking to candidate selection. Where this spec
 conflicts with the original design, this spec wins.
@@ -47,7 +48,7 @@ the `packs` table are not used to order candidates.
 | Completed-but-kept-existing | A `completed` row counts +1 even when the destination already existed and the existing file was kept | Exclude kept-existing completions | Grill round 5 |
 | Ranking scope | Within each title group only; title-group order unchanged | Good-user title groups first; flat re-rank across titles | Grill round 2 |
 | Known bad users | Still tried, last within their title group | Never tried | Grill round 2 |
-| Tie-break within class | Arrival order (existing server/channel order) | Sort by numeric score | Grill round 2 |
+| Tie-break within class | Format-list position, then arrival order (existing server/channel order); see the download format filter spec | Sort by numeric score | Grill round 2 |
 | Modes | Search mode and backlog mode | Search mode only | Grill round 3 |
 | Config surface | Boolean `search.prioritize_good_users`, default `true`, YAML-only, no CLI flag | Toggle plus thresholds; CLI override | Grill rounds 3-4 |
 
@@ -80,8 +81,9 @@ score = count(pack rows with status = 'completed')
 - Title groups keep their existing order. `_execute_groups` still stops at the first successful
   candidate in a group and falls through to the next candidate on failure, so known bad users are
   tried only after earlier candidates fail.
-- When `search.prioritize_good_users` is `false`, grouping and execution behave exactly as today
-  (pure arrival order).
+- When `search.prioritize_good_users` is `false`, reliability classes are not applied, but
+  candidates are still ordered by format-list position then arrival order (see the download format
+  filter spec).
 - Scores are loaded once before each query's grouping (per query, not per run), so outcomes
   recorded by earlier queries or earlier downloads in the same run are reflected in subsequent
   queries.

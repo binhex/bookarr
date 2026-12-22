@@ -15,6 +15,7 @@ from bookarr.search import (
     build_candidate_groups,
     candidate_matches_query,
     default_parse_result,
+    filter_allowed_formats,
     parse_search_results_text,
 )
 from bookarr.xdcc import DccOffer
@@ -1001,3 +1002,75 @@ def test_build_candidate_groups_without_user_scores_keeps_arrival_order():
     second = Candidate("undernet", "#Bookz", "Good", 2, "A - Title.epub", "Title", "A")
     groups = build_candidate_groups(Query("title", "Title"), [first, second], [])
     assert [c.bot for c in groups[0].candidates] == ["Bad", "Good"]
+
+
+def test_build_candidate_groups_without_allowed_formats_keeps_mixed_format_arrival_order():
+    mobi = Candidate("undernet", "#Bookz", "bot1", 1, "Author - Title.mobi", "Title", "Author")
+    epub = Candidate("undernet", "#Bookz", "bot2", 2, "Author - Title.epub", "Title", "Author")
+    groups = build_candidate_groups(Query("title", "Title"), [mobi, epub], [])
+    assert [c.filename for c in groups[0].candidates] == ["Author - Title.mobi", "Author - Title.epub"]
+
+
+def test_filter_allowed_formats_keeps_allowed_in_input_order():
+    epub = Candidate("undernet", "#Bookz", "bot1", 1, "Author - Title.EPUB", "Title", "Author")
+    mobi = Candidate("undernet", "#Bookz", "bot2", 2, "Author - Title.mobi", "Title", "Author")
+    pdf = Candidate("undernet", "#Bookz", "bot3", 3, "Author - Title.pdf", "Title", "Author")
+    assert filter_allowed_formats([mobi, epub, pdf], (".epub", ".mobi")) == [mobi, epub]
+    assert filter_allowed_formats([], (".epub",)) == []
+
+
+def test_filter_allowed_formats_drops_extensionless_candidate():
+    bare = Candidate("undernet", "#Bookz", "bot1", 1, "Author - Title", "Title", "Author")
+    assert filter_allowed_formats([bare], (".epub",)) == []
+
+
+def test_filter_allowed_formats_logs_dropped_candidate_at_debug():
+    mobi = Candidate("undernet", "#Bookz", "bot2", 2, "Author - Title.mobi", "Title", "Author")
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="DEBUG")
+    try:
+        assert filter_allowed_formats([mobi], (".epub",)) == []
+    finally:
+        logger.remove(handler_id)
+    assert any("Title.mobi" in line and "mobi" in line and "bot2" in line for line in logged)
+
+
+def test_build_candidate_groups_orders_format_list_after_reliability_class():
+    good_mobi = Candidate("undernet", "#Bookz", "goodbot", 1, "Author - Title.mobi", "Title", "Author")
+    good_epub = Candidate("undernet", "#Bookz", "goodbot2", 2, "Author - Title.epub", "Title", "Author")
+    bad_epub = Candidate("undernet", "#Bookz", "badbot", 3, "Author - Title.epub", "Title", "Author")
+    scores = {("undernet", "goodbot"): 2, ("undernet", "goodbot2"): 1, ("undernet", "badbot"): -2}
+    groups = build_candidate_groups(
+        Query("title", "Title"),
+        [good_mobi, bad_epub, good_epub],
+        [],
+        user_scores=scores,
+        allowed_formats=(".epub", ".mobi"),
+    )
+    assert [c.bot for c in groups[0].candidates] == ["goodbot2", "goodbot", "badbot"]
+
+
+def test_build_candidate_groups_format_order_keeps_arrival_within_same_format():
+    first = Candidate("undernet", "#Bookz", "bot1", 1, "Author - Title.epub", "Title", "Author")
+    second = Candidate("undernet", "#Bookz", "bot2", 2, "Author - Title.epub", "Title", "Author")
+    mobi = Candidate("undernet", "#Bookz", "bot3", 3, "Author - Title.mobi", "Title", "Author")
+    groups = build_candidate_groups(
+        Query("title", "Title"), [mobi, first, second], [], allowed_formats=(".epub", ".mobi")
+    )
+    assert [c.bot for c in groups[0].candidates] == ["bot1", "bot2", "bot3"]
+
+
+def test_build_candidate_groups_unlisted_format_uses_index_zero():
+    pdf = Candidate("undernet", "#Bookz", "bot1", 1, "Author - Title.pdf", "Title", "Author")
+    mobi = Candidate("undernet", "#Bookz", "bot2", 2, "Author - Title.mobi", "Title", "Author")
+    groups = build_candidate_groups(Query("title", "Title"), [pdf, mobi], [], allowed_formats=(".mobi",))
+    assert [c.bot for c in groups[0].candidates] == ["bot1", "bot2"]
+
+
+def test_build_candidate_groups_allowed_formats_handles_case_and_duplicates():
+    mobi = Candidate("undernet", "#Bookz", "bot1", 1, "Author - Title.mobi", "Title", "Author")
+    epub = Candidate("undernet", "#Bookz", "bot2", 2, "Author - Title.EPUB", "Title", "Author")
+    groups = build_candidate_groups(
+        Query("title", "Title"), [mobi, epub], [], allowed_formats=(".epub", ".mobi", ".EPUB")
+    )
+    assert [c.bot for c in groups[0].candidates] == ["bot2", "bot1"]

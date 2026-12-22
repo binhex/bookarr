@@ -572,17 +572,11 @@ def test_resolve_destination_sanitizes_extension():
     )
 
 
-def test_download_candidate_uses_safe_extension(tmp_path):
+def test_download_candidate_rejects_unsupported_offer_suffix(tmp_path):
     cfg, irc, repo, pacer, ft = make_env(tmp_path)
     irc.script = lambda n, t, text: irc.events.append(
-        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub* 127.0.0.1 5000 4")
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.txt 127.0.0.1 5000 4")
     )
-
-    def fake_download(offer, dest, idle):
-        dest.mkdir(parents=True, exist_ok=True)
-        p = dest / ".tmp"
-        p.write_bytes(b"data")
-        return p
 
     result = download_candidate(
         candidate(),
@@ -592,13 +586,47 @@ def test_download_candidate_uses_safe_extension(tmp_path):
         pacer=pacer,
         destination_dir=tmp_path / "downloads",
         mode="search",
-        downloader=fake_download,
+        downloader=lambda offer, dest, idle: Path("unused"),
         metadata_reader=lambda p: ("Author", "Title"),
         clock=ft.clock,
         sleeper=ft.sleeper,
     )
-    assert result.success
-    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+    assert not result.success
+    assert "not an allowed download format" in (result.error or "")
+
+
+def test_download_candidate_does_not_retry_offer_in_non_allowed_format(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(cfg, wait=replace(cfg.wait, download_seconds=1, dcc_offer_seconds=0.5))
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.mobi 127.0.0.1 5000 4")
+    )
+    warnings: list[str] = []
+    handler_id = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        result = download_candidate(
+            candidate(),
+            config=cfg,
+            irc=irc,
+            repository=repo,
+            pacer=pacer,
+            destination_dir=tmp_path / "downloads",
+            mode="search",
+            downloader=lambda offer, dest, idle: Path("unused"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    assert not result.success
+    assert "not an allowed download format" in (result.error or "")
+    assert len(irc.sent) == 1
+    assert ft.sleeps == []
+    assert any("after 1 attempt(s)" in line for line in warnings)
+    with sqlite3.connect(cfg.database.path) as connection:
+        record = connection.execute("SELECT status, last_error, attempts FROM packs").fetchone()
+    assert record[0] == "failed" and record[2] == 1
+    assert "not an allowed download format" in record[1]
 
 
 def test_download_candidate_drains_stale_dcc_offer_before_request(tmp_path):
@@ -982,3 +1010,446 @@ def test_download_candidate_respects_dcc_offer_deadline(tmp_path):
     assert irc.timeouts[0] == pytest.approx(1.0)
     assert len(irc.timeouts) == 3
     assert ft.now >= 1.0
+
+
+def test_download_candidate_accepts_extensionless_offer_with_dotted_title(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND Dr. No 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+
+
+@pytest.mark.parametrize("offer_name", ["raw.7z", "raw.123", "raw.notanextension", "raw.e-pub"])
+def test_download_candidate_rejects_numeric_and_long_offer_suffixes(tmp_path, offer_name):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", f"DCC SEND {offer_name} 127.0.0.1 5000 4")
+    )
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=lambda offer, dest, idle: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert "not an allowed download format" in (result.error or "")
+
+
+def test_download_candidate_accepts_dotted_stem_extensionless_offer(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND UFO.Crash.Secrets 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(filename="UFO.Crash.Secrets.epub", title="UFO Crash Secrets"),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+
+
+@pytest.mark.parametrize(
+    "offer_name",
+    ["Title.mobi (retail)", "Title.mobi!", "Title.mobi_", "Title.mobi.", ".mobi"],
+)
+def test_download_candidate_rejects_disallowed_offer_with_trailing_noise(tmp_path, offer_name):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", f"DCC SEND {offer_name} 127.0.0.1 5000 4")
+    )
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=lambda offer, dest, idle: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert "not an allowed download format" in (result.error or "")
+
+
+def test_download_candidate_rejects_stem_equal_disallowed_offer(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND Author - Title.pdf 127.0.0.1 5000 4")
+    )
+
+    result = download_candidate(
+        candidate(filename="Author - Title.pdf.epub"),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=lambda offer, dest, idle: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert "not an allowed download format" in (result.error or "")
+
+
+@pytest.mark.parametrize(
+    "offer_name",
+    [
+        "[Tag] Author - Title.mobi (retail)",
+        "Author - Title (v2).mobi [retail]",
+        "Title.mobi?",
+        "Title.mobi!x",
+        "Title.mobi (retail) v2",
+        "raw.e_pub",
+        "Author - Title.mo_bi",
+    ],
+)
+def test_download_candidate_rejects_annotated_or_odd_disallowed_offer(tmp_path, offer_name):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", f"DCC SEND {offer_name} 127.0.0.1 5000 4")
+    )
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=lambda offer, dest, idle: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert "not an allowed download format" in (result.error or "")
+
+
+@pytest.mark.parametrize("offer_name", ["Title.epub (v1.2)", "Title (v1.2)", "Title (v1.2).", "Title.epub)"])
+def test_download_candidate_accepts_allowed_or_extensionless_annotated_offer(tmp_path, offer_name):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", f"DCC SEND {offer_name} 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+
+
+@pytest.mark.parametrize("offer_name", ["Title.MOBI", "Title (mobi)"])
+def test_download_candidate_rejects_bracketed_or_uppercase_disallowed_offer(tmp_path, offer_name):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", f"DCC SEND {offer_name} 127.0.0.1 5000 4")
+    )
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=lambda offer, dest, idle: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert "not an allowed download format" in (result.error or "")
+
+
+@pytest.mark.parametrize("offer_name", ["Title.mobi (epub)", "Title (mobi) (retail)", "raw.txt (epub)"])
+def test_download_candidate_rejects_annotation_conflicting_with_suffix(tmp_path, offer_name):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", f"DCC SEND {offer_name} 127.0.0.1 5000 4")
+    )
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=lambda offer, dest, idle: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert "not an allowed download format" in (result.error or "")
+
+
+def test_download_candidate_prefers_allowed_suffix_over_disallowed_annotation(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND Title.epub (mobi) 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+
+
+def test_download_candidate_keeps_annotated_allowed_offer_extension(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(cfg, download=replace(cfg.download, formats=(".mobi", ".epub")))
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND Title.mobi (retail) 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+    assert result.destination_path == tmp_path / "downloads" / "Author - Title.mobi"
+
+
+@pytest.mark.parametrize("offer_name", ["'Title.epub'", "Title.epub-"])
+def test_download_candidate_accepts_quoted_or_hyphenated_allowed_offer(tmp_path, offer_name):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", f"DCC SEND {offer_name} 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+
+
+def test_download_candidate_rejects_quoted_disallowed_offer(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND 'Title.mobi' 127.0.0.1 5000 4")
+    )
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=lambda offer, dest, idle: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert "not an allowed download format" in (result.error or "")
+
+
+def test_download_candidate_rejects_dotted_stem_offer_with_disallowed_annotation(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND UFO.Crash.Secrets (mobi) 127.0.0.1 5000 4")
+    )
+
+    result = download_candidate(
+        candidate(filename="UFO.Crash.Secrets.epub", title="UFO Crash Secrets"),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=lambda offer, dest, idle: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert "not an allowed download format" in (result.error or "")
+
+
+def test_download_candidate_keeps_annotation_only_allowed_offer_extension(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(cfg, download=replace(cfg.download, formats=(".mobi", ".epub")))
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND Title (mobi) 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success
+    assert result.destination_path == tmp_path / "downloads" / "Author - Title.mobi"
+
+
+def test_download_candidate_offer_format_error_preserves_completed_record(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(cfg, wait=replace(cfg.wait, dcc_offer_seconds=0.5), retry=replace(cfg.retry, pack_retries=3))
+    rec = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Other.epub", "Author", "Title"))
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    done = downloads / "done.epub"
+    done.write_bytes(b"old")
+    repo.mark_completed(rec.id, done)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.mobi 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=lambda o, d, i: Path("unused"),
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    stored = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Other.epub", "Author", "Title"))
+    assert stored.status == "completed"
+    assert stored.filename == "Other.epub"
+    assert stored.destination_path == str(done)
+    assert len(irc.sent) == 1 and ft.sleeps == []

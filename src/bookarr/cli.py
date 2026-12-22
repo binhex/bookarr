@@ -50,7 +50,7 @@ _LOG_FORMAT = "<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</l
 
 @dataclass
 class CliContext:
-    """Shared Click context carrying the loaded configuration and config path."""
+    """Shared Click context carrying the loaded configuration, config path and project root."""
 
     config: AppConfig
     config_path: str | None
@@ -162,12 +162,18 @@ class BookarrGroup(click.Group):
     "--pack-retries",
     type=int,
     default=None,
-    help="Number of retries per pack download (missing DCC offers are not retried).",
+    help="Number of retries per pack download (missing DCC offers and disallowed-format offers are not retried).",
 )
 @click.option("--join-retries", type=int, default=None, help="Number of retries when rejoining a channel.")
 @click.option("--servers", default=None, help="Comma-separated network specifications (label=host:port).")
 @click.option("--channels", default=None, help="Comma-separated channel specifications (channel@network).")
 @click.option("--nick", default=None, help="IRC nickname (overrides irc.nick; default bookarr).")
+@click.option(
+    "--format",
+    "formats",
+    default=None,
+    help="Comma-separated allowed download formats (overrides download.formats; default epub).",
+)
 @click.pass_context
 def cli(
     ctx: click.Context,
@@ -182,6 +188,7 @@ def cli(
     servers: str | None,
     channels: str | None,
     nick: str | None,
+    formats: str | None,
 ) -> None:
     """Search and download e-books over IRC (XDCC) and maintain e-book libraries."""
     overrides = ConfigOverrides(
@@ -195,6 +202,7 @@ def cli(
         servers=servers,
         channels=channels,
         nick=nick,
+        formats=formats,
     )
     root = get_project_root()
     try:

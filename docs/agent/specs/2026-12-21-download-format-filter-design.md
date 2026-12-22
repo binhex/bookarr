@@ -59,6 +59,14 @@ A candidate's format is the lowercase file extension of its filename. A candidat
 only when that extension is in the format list; otherwise it is skipped with one DEBUG log line and
 is never requested from a bot.
 
+A received DCC offer whose filename carries a non-empty suffix that is not an allowed format (for
+example `raw.txt` or a different supported format) is rejected before transfer. The pack is marked
+failed without retry, and the next candidate in the title group is tried; an extensionless offer
+filename keeps using the candidate's allowed extension. Offer suffixes ignore trailing bracketed annotations and trailing punctuation and are read as the first token after the last dot (a dot
+followed by whitespace is not an extension); an offer equal to the candidate stem whose
+suffix is not a supported format is treated as extensionless, and a trailing bracket
+annotation naming a supported format is used when the stripped offer name has no suffix.
+
 Inside a title group, candidates are tried in this order: reliability class (known good, then
 neutral, then known bad), then position of the candidate's extension in the format list, then
 arrival order. Reliability class stays first so a known-bad pack user's preferred format is not
@@ -116,11 +124,12 @@ bookarr --format epub backlog --library "/books/scifi"
 - Add a frozen dataclass `DownloadConfig` with one field, `formats: tuple[str, ...]` in canonical
   dotted form (`(".epub",)`), and add `download: DownloadConfig` to `AppConfig`.
 - Add `ConfigOverrides.formats: str | None = None`.
-- Add shared validation helpers in `src/bookarr/normalize.py` so config and CLI use one rule:
-  `normalise_format(value: str, name: str) -> str` returning a canonical dotted extension and
-  raising `ConfigError` for unknown or control-character values, and `normalise_formats(values,
-  name) -> tuple[str, ...]` trimming, case-folding, stripping a leading dot, rejecting unknown
-  values, and de-duplicating while preserving order.
+- Add shared validation helpers in `src/bookarr/config.py` (the plan moved them there from
+  `normalize.py` to keep `ConfigError` ownership and avoid a config-to-normalize import cycle) so
+  config and CLI use one rule: `normalise_format(value: str, name: str) -> str` returning a
+  canonical dotted extension and raising `ConfigError` for unknown or control-character values, and
+  `normalise_formats(values, name) -> tuple[str, ...]` trimming, case-folding, stripping a leading
+  dot, rejecting unknown values, and de-duplicating while preserving order.
 - `_parse_download(value)` validates the mapping, allowed keys `{"formats"}`, list type, non-empty
   list, and calls `normalise_formats`. The `formats` value must be a YAML list; a scalar string in
   YAML is rejected.
@@ -164,9 +173,12 @@ bookarr --format epub backlog --library "/books/scifi"
 - Unknown format, empty list, non-list YAML value, non-string entry, scalar YAML value, empty CLI
   value and CLI entry with no value all fail before any IRC connection is opened, via the existing
   `ConfigError` handling. Unknown values from the CLI name `--format`; an empty or malformed CLI
-  value reports `--format must be a non-empty comma-separated list of formats`.
-- Control characters in a format value are rejected by the normalisation helper.
-- Filtering has no partial-failure path: each candidate is either kept or dropped.
+  value reports `--format must be a non-empty comma-separated list of formats`, and a CLI value
+  containing control characters reports `--format must not contain control characters`.
+- Control characters in a YAML format value are rejected by the normalisation helper.
+- Candidate filtering has no partial-failure path: each candidate is either kept or dropped. A
+  rejected DCC offer marks its pack failed (one attempt, no retry), increments `failed_packs`, and
+  falls through to the next candidate in the title group.
 
 ## Testing
 
@@ -183,9 +195,12 @@ Unit tests under `tests/unit/`, pytest `unit` marker, `uv run` commands, no new 
 - `test_search.py`: `filter_allowed_formats` keeps allowed, drops others at DEBUG; title-group
   ordering is reliability class, then format-list position, then arrival; baseline ordering is
   unchanged when `allowed_formats` is omitted.
-- `test_runner.py`: search and backlog runs drop non-allowed candidates, never request their packs,
-  and still report all parsed candidates in `summary.candidates`; owned-book skip is unchanged for
-  a library book of another format.
+- `tests/unit/test_runner_runs.py`: search and backlog runs drop non-allowed candidates, never
+  request their packs, and still report all parsed candidates in `summary.candidates`; both modes
+  respect format-list ordering with group fallback; owned-book skip is unchanged for a library
+  book of another format; a mismatched DCC offer is rejected and the next candidate is downloaded.
+- `tests/unit/test_runner_download.py`: a DCC offer whose filename suffix is not an allowed format
+  is rejected without retry (one request, no sleeps, pack `failed` with `attempts = 1`).
 
 ## Documentation
 
@@ -196,8 +211,9 @@ Unit tests under `tests/unit/`, pytest `unit` marker, `uv run` commands, no new 
 - The canonical stored form is the lowercase dotted extension (`(".epub",)`), matching
   `SUPPORTED_EXTENSIONS`; YAML and CLI accept `epub` or `.epub`, and generated YAML shows `epub`.
 - `download.formats` must be a YAML list; the comma-separated form exists only on the CLI.
-- Format validation and normalisation live in `normalize.py` so config and CLI cannot drift;
-  the CLI reuses `parse_csv_list` for splitting.
+- Format validation and normalisation live in `config.py` so config and CLI cannot drift
+  (moved from `normalize.py` to keep `ConfigError` ownership and avoid an import cycle);
+  the CLI reuses `parse_csv_list` for splitting and checks `reject_controls` first.
 - Filtering happens in the runner after the existing counters, implemented as a helper in
   `search.py`; ordering is added to `build_candidate_groups` as an optional keyword so existing
   callers and tests keep their current behaviour.

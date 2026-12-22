@@ -2,7 +2,8 @@
 
 Date: 2026-12-19
 Status: Draft for user review
-Amended by: [Good User Prioritisation Design](2026-12-21-good-user-prioritisation-design.md)
+Amended by: [Good User Prioritisation Design](2026-12-21-good-user-prioritisation-design.md),
+[Download Format Filter Design](2026-12-21-download-format-filter-design.md)
 
 ## Overview
 
@@ -112,6 +113,9 @@ irc:
 search:
   output_dir: downloads
   prioritize_good_users: true
+download:
+  formats:
+    - epub
 wait:
   search_seconds: 10
   download_seconds: 10
@@ -144,6 +148,8 @@ database:
 Global options apply before the subcommand: `bookarr [GLOBAL OPTIONS] <mode> [MODE OPTIONS]`.
 
 - `--config PATH`, `--database-path PATH`, `--log-level LEVEL`, `--log-path PATH`
+- `--format LIST` — comma-separated allowed download formats replacing `download.formats`;
+  default `epub` only
 - `--search-wait SECONDS`, `--download-wait SECONDS`
 - `--pack-retries N`, `--join-retries N`
 - `--servers SPEC`, `--channels SPEC` — comma-separated overrides:
@@ -187,10 +193,12 @@ Modules under `src/bookarr/`:
 - `queue.py` — the global serial request queue and pacing (search/download waits, timeouts).
 - `xdcc.py` — send pack request, receive CTCP `DCC SEND` offer, connect and stream file into a
   `.part` file with DCC ACKs, verify byte size, reject unsafe filenames.
-- `runner.py` — orchestrate search and backlog runs: candidate filtering, ownership checks,
-  pack selection (first valid candidate in title-group order, with good-user ranking inside each
-  group when `search.prioritize_good_users` is enabled, and serial fallback; see the 2026-12-21
-  good-user prioritisation spec), retries, download placement, run summary.
+- `runner.py` — orchestrate search and backlog runs: candidate filtering (dropping candidates
+  whose extension is not in `download.formats`), ownership checks, pack selection (first valid
+  candidate in title-group order, with good-user ranking inside each group when
+  `search.prioritize_good_users` is enabled and format-list position then arrival order inside
+  each class, and serial fallback; see the 2026-12-21 good-user prioritisation spec and the 2026-12-21
+  download format filter spec), retries, download placement, run summary.
 - `scheduler.py` — APScheduler `CronTrigger.from_crontab` daemon wiring around the backlog pass.
 - `logger.py`, `utils.py` — existing template helpers, renamed.
 
@@ -277,10 +285,12 @@ can be unit-tested with fakes.
 ### Candidate selection and pack downloads
 
 - When a title is missing and multiple bots/channels offer a candidate, Bookarr takes the first
-  valid candidate in title-group order. Within each title group, when
-  `search.prioritize_good_users` is enabled (default), candidates are ordered known good pack
-  users first, neutral next, known bad users last, with arrival order preserved inside each
-  class; when disabled, arrival order is used. Only if that request fails does it try the
+  valid candidate in title-group order. Candidates whose extension is not in `download.formats`
+  (default `[epub]`) are dropped before grouping and never requested. Within each title group,
+  when `search.prioritize_good_users` is enabled (default), candidates are ordered known good
+  pack users first, neutral next, known bad users last, and within each class by position in
+  `download.formats` then arrival order; when disabled, format-list position then arrival order
+  is used. Only if that request fails does it try the
   next candidate (serial fallback). No two pack requests for the same normalized title run
   concurrently.
 - Default pack request message: `PRIVMSG <bot> :xdcc send #<pack>`. Live results-archive
@@ -301,7 +311,9 @@ can be unit-tested with fakes.
   initial attempt (default 3 retries) with exponential backoff starting at
   `retry.pack_backoff_seconds` (default 10s: 10s, 20s, 40s), still subject to queue pacing. A
   pack that receives no DCC offer within `wait.dcc_offer_seconds` is not retried further; it is
-  recorded `failed` after that attempt. Any pack still failing is recorded `failed` with its last
+  recorded `failed` after that attempt. A DCC offer whose filename names a disallowed download
+  format is also rejected without retry and the pack is recorded `failed`. Any pack still failing
+  is recorded `failed` with its last
   error and may be requested again on a later run when it appears in search results.
 
 ### IRC pacing, kicks and bans
