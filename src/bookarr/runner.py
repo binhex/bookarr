@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import lzma
 import re
 import tempfile
@@ -11,6 +12,7 @@ import zipfile
 import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -609,10 +611,113 @@ def _extract_search_results_text(path: Path, *, offer_was_zip: bool) -> str:
     return text
 
 
+def _utc_now() -> datetime:
+    """Return the current UTC instant for saved search results timestamps."""
+    return datetime.now(UTC)
+
+
+_MAX_RESULTS_COMPONENT_BYTES = 50
+_PARSED_RESULTS_SUFFIX = ".parsed.json"
+
+
+def _archive_suffix(offer_filename: str) -> str:
+    """Return the received archive suffix (`.txt` or `.zip`), or "" when absent."""
+    if offer_filename.casefold().endswith((".zip", ".txt")):
+        return offer_filename[-4:]
+    return ""  # defensive: only gated .txt/.zip offers reach the save path
+
+
+def _saved_archive_name(offer_filename: str, network: str, channel: str, now: datetime) -> str:
+    """Return the sanitised basename for a saved search results archive."""
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    network_part = sanitize_filename(network, max_bytes=_MAX_RESULTS_COMPONENT_BYTES)
+    channel_part = sanitize_filename(channel, max_bytes=_MAX_RESULTS_COMPONENT_BYTES)
+    prefix = f"{stamp}-{network_part}-{channel_part}-"
+    suffix = _archive_suffix(offer_filename)
+    stem_source = offer_filename[: len(offer_filename) - len(suffix)] if suffix else offer_filename
+    reserve = max(len(suffix.encode("utf-8")), len(_PARSED_RESULTS_SUFFIX))
+    budget = max(1, 255 - len(prefix.encode("utf-8")) - reserve)
+    return f"{prefix}{sanitize_filename(stem_source, max_bytes=budget)}{suffix}"
+
+
+def _parsed_results_path(raw_path: Path) -> Path:
+    """Return the parsed listing path paired with a saved raw archive."""
+    suffix = _archive_suffix(raw_path.name)
+    base = raw_path.name[: len(raw_path.name) - len(suffix)] if suffix else raw_path.name
+    return raw_path.with_name(f"{base}{_PARSED_RESULTS_SUFFIX}")
+
+
+def _save_search_archive(
+    config: AppConfig,
+    channel_cfg: ChannelConfig,
+    offer: DccOffer,
+    archive_path: Path,
+    now: datetime,
+) -> Path | None:
+    try:
+        target = config.search.results_dir / _saved_archive_name(
+            offer.filename, channel_cfg.network, channel_cfg.name, now
+        )
+        data = archive_path.read_bytes()
+        config.search.results_dir.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    except (OSError, UnicodeError) as exc:
+        logger.warning(
+            "cannot save search results archive {!r} to {}: {}", offer.filename, config.search.results_dir, exc
+        )
+        return None
+    parsed_path = _parsed_results_path(target)
+    try:
+        parsed_path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("cannot remove stale parsed search results {}: {}", parsed_path, exc)
+    logger.info("saved search results archive: path={}", target)
+    return target
+
+
+def _write_parsed_results(
+    raw_path: Path,
+    query: Query,
+    channel_cfg: ChannelConfig,
+    offer: DccOffer,
+    candidates: Sequence[Candidate],
+    now: datetime,
+) -> None:
+    parsed_path = _parsed_results_path(raw_path)
+    payload = {
+        "query": query.value,
+        "query_kind": query.kind,
+        "network": channel_cfg.network,
+        "channel": channel_cfg.name,
+        "timestamp": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "source_filename": offer.filename,
+        "candidates": [
+            {
+                "network": candidate.network,
+                "channel": candidate.channel,
+                "bot": candidate.bot,
+                "pack_number": candidate.pack_number,
+                "filename": candidate.filename,
+                "title": candidate.title,
+                "author": candidate.author,
+            }
+            for candidate in candidates
+        ],
+    }
+    try:
+        data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        parsed_path.write_bytes(data)
+    except (OSError, UnicodeError) as exc:
+        logger.warning("cannot write parsed search results to {}: {}", parsed_path, exc)
+        return
+    logger.info("wrote parsed search results: path={}", parsed_path)
+
+
 def _load_search_results_archive(
     offer: DccOffer,
     config: AppConfig,
     channel_cfg: ChannelConfig,
+    query: Query,
     timeout_seconds: float,
 ) -> list[Candidate]:
     if offer.size > _MAX_SEARCH_ARCHIVE_BYTES:
@@ -625,8 +730,13 @@ def _load_search_results_archive(
             allow_private_hosts=config.irc.allow_private_dcc,
             max_seconds=timeout_seconds,
         )
+        now = _utc_now()
+        saved_path = _save_search_archive(config, channel_cfg, offer, archive_path, now)
         text = _extract_search_results_text(archive_path, offer_was_zip=offer.filename.casefold().endswith(".zip"))
-    return parse_search_results_text(text, network=channel_cfg.network, channel=channel_cfg.name)
+    candidates = parse_search_results_text(text, network=channel_cfg.network, channel=channel_cfg.name)
+    if saved_path is not None:
+        _write_parsed_results(saved_path, query, channel_cfg, offer, candidates, now)
+    return candidates
 
 
 def _collect_search_archive(
@@ -634,6 +744,7 @@ def _collect_search_archive(
     event: IrcMessage,
     offer: DccOffer,
     config: AppConfig,
+    query: Query,
     summary: RunSummary,
     timeout_seconds: float,
 ) -> list[Candidate] | None:
@@ -645,7 +756,7 @@ def _collect_search_archive(
         offer.filename,
     )
     try:
-        candidates = _load_search_results_archive(offer, config, channel_cfg, timeout_seconds)
+        candidates = _load_search_results_archive(offer, config, channel_cfg, query, timeout_seconds)
     except Exception as exc:
         summary.failed_searches += 1
         logger.warning(
@@ -763,7 +874,9 @@ def _collect_private_archive_candidates(
             channel_cfg.name,
         )
         return []
-    archive_candidates = _collect_search_archive(channel_cfg, event, archive_offer, config, summary, timeout_seconds)
+    archive_candidates = _collect_search_archive(
+        channel_cfg, event, archive_offer, config, query, summary, timeout_seconds
+    )
     if archive_candidates is None:
         state.release_archive_offer(event.sender, archive_offer)
         return []

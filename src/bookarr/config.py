@@ -51,7 +51,7 @@ _DEFAULTS: dict[str, Any] = {
             },
         ],
     },
-    "search": {"output_dir": "downloads", "prioritize_good_users": True},
+    "search": {"output_dir": "downloads", "results_dir": "searches", "prioritize_good_users": True},
     "download": {"formats": ["epub"]},
     "wait": {
         "search_seconds": 10.0,
@@ -107,9 +107,10 @@ class IrcConfig:
 
 @dataclass(frozen=True)
 class SearchConfig:
-    """Search mode output and candidate-ranking settings."""
+    """Search mode output directory, saved search results directory and candidate-ranking settings."""
 
     output_dir: Path
+    results_dir: Path
     prioritize_good_users: bool = True
 
 
@@ -184,6 +185,7 @@ class ConfigOverrides:
     channels: str | None = None
     nick: str | None = None
     formats: str | None = None
+    results_dir: str | None = None
 
 
 def resolve_config_path(config_path: str | None, *, project_root: Path) -> Path:
@@ -552,10 +554,11 @@ def _parse_irc(value: Any) -> IrcConfig:
 
 def _parse_search(value: Any, project_root: Path) -> SearchConfig:
     section = _as_mapping(value, "search")
-    _check_keys(section, {"output_dir", "prioritize_good_users"}, "search")
+    _check_keys(section, {"output_dir", "results_dir", "prioritize_good_users"}, "search")
     output_dir = _resolve_path(section.get("output_dir"), "search.output_dir", project_root)
+    results_dir = _resolve_path(section.get("results_dir"), "search.results_dir", project_root)
     prioritize = _as_bool(section.get("prioritize_good_users", True), "search.prioritize_good_users")
-    return SearchConfig(output_dir=output_dir, prioritize_good_users=prioritize)
+    return SearchConfig(output_dir=output_dir, results_dir=results_dir, prioritize_good_users=prioritize)
 
 
 def normalise_format(value: Any, name: str) -> str:
@@ -847,10 +850,16 @@ def _override_database(cfg: AppConfig, overrides: ConfigOverrides, project_root:
     return DatabaseConfig(path=_resolve_path(overrides.database_path, "database_path", project_root))
 
 
+def _override_search(cfg: AppConfig, overrides: ConfigOverrides, project_root: Path) -> SearchConfig:
+    if overrides.results_dir is None:
+        return cfg.search
+    return replace(cfg.search, results_dir=_resolve_path(overrides.results_dir, "results_dir", project_root))
+
+
 def _apply_overrides(cfg: AppConfig, overrides: ConfigOverrides, project_root: Path) -> AppConfig:
     return AppConfig(
         irc=_override_irc(cfg, overrides),
-        search=cfg.search,
+        search=_override_search(cfg, overrides, project_root),
         download=_override_download(cfg, overrides),
         wait=_override_wait(cfg, overrides),
         retry=_override_retry(cfg, overrides),

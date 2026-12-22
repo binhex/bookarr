@@ -57,6 +57,8 @@ Global options can be placed before the subcommand and override the YAML configu
 - `--config <path>`: YAML configuration file (defaults to `configs/bookarr.yaml`; generated with defaults on the first valid `search` or `backlog` run if absent; existing files are never overwritten; relative paths resolve against the project root).
 - `--nick <nick>`: IRC nickname overriding `irc.nick` (default `bookarr`); runtime-only and not written into generated config.
 - `--format <list>`: Comma-separated allowed download formats overriding `download.formats` (default `epub`); rejects unknown extensions.
+- `--results-dir <path>`: directory for saved search results archives and their parsed JSON listings
+  (default `searches` under the project root); overrides `search.results_dir` for both modes.
 - `--database-path <path>`: SQLite database path (default `db/Bookarr.db`).
 - `--log-level <level>`: `DEBUG`, `INFO`, `SUCCESS`, `WARNING` or `ERROR` (default `INFO`).
 - `--log-path <path>`: log file path (default `logs/bookarr.log`).
@@ -80,6 +82,8 @@ Defaults:
 - License: GPL-3.0-only (see `LICENSE`).
 - Supported e-book extensions: `.epub`, `.mobi`, `.azw`, `.azw3`, `.pdf`.
 - Download formats: only candidates whose extension is in `download.formats` are downloaded, with no fallback to another format; the default is `epub` only.
+- Search results storage: downloaded search results archives are saved under `searches` with a parsed
+  `.parsed.json` candidate listing beside each archive; save failures log a warning and never stop a search.
 
 ## YAML configuration
 
@@ -110,6 +114,7 @@ irc:
       result_pattern: ""
 search:
   output_dir: downloads
+  results_dir: searches
   prioritize_good_users: true  # try known good pack users first, known bad last within a title
 download:
   formats:

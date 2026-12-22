@@ -169,6 +169,11 @@ class BookarrGroup(click.Group):
 @click.option("--channels", default=None, help="Comma-separated channel specifications (channel@network).")
 @click.option("--nick", default=None, help="IRC nickname (overrides irc.nick; default bookarr).")
 @click.option(
+    "--results-dir",
+    default=None,
+    help="Directory for saved search results files (overrides search.results_dir; default searches).",
+)
+@click.option(
     "--format",
     "formats",
     default=None,
@@ -188,6 +193,7 @@ def cli(
     servers: str | None,
     channels: str | None,
     nick: str | None,
+    results_dir: str | None,
     formats: str | None,
 ) -> None:
     """Search and download e-books over IRC (XDCC) and maintain e-book libraries."""
@@ -202,6 +208,7 @@ def cli(
         servers=servers,
         channels=channels,
         nick=nick,
+        results_dir=results_dir,
         formats=formats,
     )
     root = get_project_root()

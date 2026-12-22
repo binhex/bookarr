@@ -198,16 +198,23 @@ bookarr --results-dir /books/results backlog --library "/books/scifi"
   already carry `query`.
 - Keep `download_offer` into the existing `tempfile.TemporaryDirectory` so partial transfers never
   leave files in the results directory. After a successful transfer, a new helper saves the pair:
-  - `_save_search_archive(config, channel_cfg, query, offer, archive_path)` builds the raw target
-    path from the UTC stamp and sanitised components, creates `config.search.results_dir` on
-    demand, writes the archive bytes (overwriting), logs the path at `INFO`, then returns the raw
-    target path (or `None` when saving failed with a logged warning).
-  - `_write_parsed_results(raw_path, query, channel_cfg, offer, candidates)` writes the JSON
+  - `_save_search_archive(config, channel_cfg, offer, archive_path, now)` builds the raw target
+    path from the UTC stamp and sanitised components (network and channel capped at 50 bytes so
+    the combined basename fits 255 bytes), creates `config.search.results_dir` on demand, writes
+    the archive bytes (overwriting), logs the path at `INFO`, then returns the raw target path
+    (or `None` when saving failed with a logged warning).
+  - `_write_parsed_results(raw_path, query, channel_cfg, offer, candidates, now)` writes the JSON
     listing beside a saved raw path using `json.dumps(..., indent=2, ensure_ascii=False) + "\n"`,
-    logging the path at `INFO` or a warning on `OSError`.
+    logging the path at `INFO` or a warning on `OSError`/`UnicodeError`.
+  - Saving a raw archive removes any existing paired `.parsed.json` before parsing, so a parse
+    failure on a same-name overwrite leaves no listing for the new raw archive.
+  - The save instant comes from `_utc_now()` so the filename stamp and JSON `timestamp` share one
+    instant; the parsed listing path strips the received `.txt`/`.zip` suffix and appends
+    `.parsed.json`.
 - `_load_search_results_archive` parses the archive from the downloaded temp path as today, then
   writes the parsed listing only when the raw archive was saved and parsing succeeded. Saving
-  helpers catch `OSError` and log warnings; they never raise into the search flow.
+  helpers catch `OSError` and `UnicodeError` and log warnings; they never raise into the search
+  flow.
 - Candidate objects are serialised field by field (`network`, `channel`, `bot`, `pack_number`,
   `filename`, `title`, `author`); internal `request` and `request_target` fields are not written.
 - No new dependency: `json`, `datetime` (`UTC`) and existing `sanitize_filename`.

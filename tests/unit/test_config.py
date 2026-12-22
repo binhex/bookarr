@@ -34,6 +34,7 @@ def test_defaults_match_spec(tmp_path):
     assert (cfg.retry.pack_retries, cfg.retry.pack_backoff_seconds) == (3, 10.0)
     assert (cfg.retry.join_retries, cfg.retry.join_backoff_seconds) == (3, 30.0)
     assert cfg.search.output_dir == tmp_path / "downloads"
+    assert cfg.search.results_dir == tmp_path / "searches"
     assert cfg.logging.path == tmp_path / "logs" / "bookarr.log"
     assert cfg.database.path == tmp_path / "db" / "Bookarr.db"
 
@@ -401,7 +402,9 @@ def test_ensure_default_config_writes_full_plain_defaults(tmp_path):
         set(channel) == {"name", "network", "search_command", "search_bot", "result_pattern"}
         for channel in raw["irc"]["channels"]
     )
-    assert raw["search"] == {"output_dir": "downloads", "prioritize_good_users": True}
+    assert raw["search"] == {"output_dir": "downloads", "results_dir": "searches", "prioritize_good_users": True}
+    search_block = text.split("search:\n", 1)[1].split("download:\n", 1)[0]
+    assert search_block.index("output_dir: downloads") < search_block.index("results_dir: searches")
     assert raw["wait"] == {
         "search_seconds": 10.0,
         "download_seconds": 10.0,
@@ -622,3 +625,43 @@ def test_format_override_unknown_value_names_option(tmp_path):
 def test_format_override_rejects_non_string(tmp_path):
     with pytest.raises(ConfigError, match="--format must be a string"):
         load_config(None, project_root=tmp_path, overrides=ConfigOverrides(formats=5))  # type: ignore[arg-type]
+
+
+def test_search_results_dir_relative_absolute_and_tilde(tmp_path, monkeypatch):
+    (tmp_path / "configs").mkdir()
+    config_file = tmp_path / "configs" / "bookarr.yaml"
+    config_file.write_text("search:\n  results_dir: out/results\n", encoding="utf-8")
+    assert load_config(None, project_root=tmp_path).search.results_dir == tmp_path / "out" / "results"
+    absolute = tmp_path / "abs"
+    config_file.write_text(f"search:\n  results_dir: {absolute}\n", encoding="utf-8")
+    assert load_config(None, project_root=tmp_path).search.results_dir == absolute
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    config_file.write_text("search:\n  results_dir: ~/saved\n", encoding="utf-8")
+    assert load_config(None, project_root=tmp_path).search.results_dir == tmp_path / "home" / "saved"
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "5", "true", "null", '"a\\nb"'])
+def test_search_results_dir_rejects_invalid_values(tmp_path, bad):
+    path = tmp_path / "bad.yaml"
+    path.write_text(f"search:\n  results_dir: {bad}\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="search.results_dir"):
+        load_config(str(path), project_root=tmp_path)
+
+
+def test_results_dir_override_replaces_only_results_dir(tmp_path):
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "bookarr.yaml").write_text(
+        "search:\n  output_dir: books\n  results_dir: yamlresults\n", encoding="utf-8"
+    )
+    cfg = load_config(None, project_root=tmp_path, overrides=ConfigOverrides(results_dir="cliresults"))
+    assert cfg.search.results_dir == tmp_path / "cliresults"
+    assert cfg.search.output_dir == tmp_path / "books"
+    with pytest.raises(ConfigError, match="results_dir"):
+        load_config(None, project_root=tmp_path, overrides=ConfigOverrides(results_dir=""))
+
+
+def test_search_rejects_unknown_key_after_results_dir(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text("search:\n  results_dir: saved\n  bogus: 1\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="unknown key\\(s\\) in search: bogus"):
+        load_config(str(path), project_root=tmp_path)

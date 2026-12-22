@@ -112,6 +112,7 @@ irc:
       result_pattern: ""
 search:
   output_dir: downloads
+  results_dir: searches
   prioritize_good_users: true
 download:
   formats:
@@ -134,7 +135,7 @@ database:
   path: db/Bookarr.db
 ```
 
-- Relative paths (`search.output_dir`, `logging.path`, `database.path`) resolve against the
+- Relative paths (`search.output_dir`, `search.results_dir`, `logging.path`, `database.path`) resolve against the
   project root. The [config generation and IRC nickname design](2026-12-19-bookarr-config-nickname-design.md)
   supersedes `--config` handling: an explicit relative `--config` resolves against the project root, and
   a missing target (explicit or default `configs/bookarr.yaml`) is generated with built-in defaults on
@@ -150,6 +151,8 @@ Global options apply before the subcommand: `bookarr [GLOBAL OPTIONS] <mode> [MO
 - `--config PATH`, `--database-path PATH`, `--log-level LEVEL`, `--log-path PATH`
 - `--format LIST` — comma-separated allowed download formats replacing `download.formats`;
   default `epub` only
+- `--results-dir PATH` — directory for saved search results archives and their parsed JSON
+  listings, replacing `search.results_dir` (default `searches` under the project root)
 - `--search-wait SECONDS`, `--download-wait SECONDS`
 - `--pack-retries N`, `--join-retries N`
 - `--servers SPEC`, `--channels SPEC` — comma-separated overrides:
@@ -275,7 +278,9 @@ can be unit-tested with fakes.
 - Live SearchBot private results archives: when a channel bot replies with a private DCC
   `.txt`/`.zip` results archive, Bookarr downloads it within the remaining reply window, enforces
   archive size (5 MiB), extracted-text (1 MiB), and member-count (20 `.txt` entries) caps, parses
-  `!Bot filename` result lines, and sends each `!Bot filename` trigger to the channel. Archive offers
+  `!Bot filename` result lines, and sends each `!Bot filename` trigger to the channel. The
+  downloaded archive is saved in the search results directory (`search.results_dir`, default
+  `searches`) with a `.parsed.json` listing of every parsed candidate beside it. Archive offers
   are accepted only from a configured `search_bot`, or from the pinned default channel bot
   (`SearchOok` on `#Bookz`/undernet, `Search` on `#ebooks`/irchighway) after a current-query private
   notice; custom channels without `search_bot` and ambiguous multi-channel networks ignore private

@@ -37,7 +37,7 @@ def test_help_and_input_errors(tmp_path):
     assert result.exit_code == 1
 
 
-def test_search_wires_queries_config_and_exit_codes(tmp_path, monkeypatch):
+def test_search_wires_queries_config_and_exit_codes(tmp_path, monkeypatch, isolated_project_root):
     captured = {}
 
     def fake_run_search(config, queries, *, irc, repository):
@@ -70,6 +70,7 @@ def test_search_wires_queries_config_and_exit_codes(tmp_path, monkeypatch):
     assert result.exit_code == 0
     assert captured["config"].wait.search_seconds == 2.0
     assert captured["config"].search.output_dir == (tmp_path / "out").resolve()
+    assert captured["config"].search.results_dir == isolated_project_root / "searches"
     assert [(q.kind, q.value) for q in captured["queries"]] == [("author", "A"), ("author", "B"), ("title", "T")]
     monkeypatch.setattr("bookarr.cli.run_search", lambda *a, **k: RunSummary(failed_packs=1))
     failed = runner.invoke(cli, base_opts(tmp_path) + ["search", "--title", "T"])
@@ -590,3 +591,36 @@ def test_search_with_format_generates_default_bookarr(tmp_path, monkeypatch, iso
     target = isolated_project_root / "configs" / "bookarr.yaml"
     assert result.exit_code == 0 and captured["formats"] == (".mobi",)
     assert yaml.safe_load(target.read_text(encoding="utf-8"))["download"] == {"formats": ["epub"]}
+
+
+def test_results_dir_cli_option_reaches_config_for_both_modes(tmp_path, monkeypatch, isolated_project_root):
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        captured["search"] = config.search.results_dir
+        return RunSummary()
+
+    def fake_run_backlog(config, library_paths, *, irc, repository):
+        captured["backlog"] = config.search.results_dir
+        return RunSummary()
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    monkeypatch.setattr("bookarr.cli.run_backlog", fake_run_backlog)
+    runner = CliRunner()
+    result = runner.invoke(cli, base_opts(tmp_path) + ["--results-dir", "saved", "search", "--title", "T"])
+    assert result.exit_code == 0 and captured["search"] == isolated_project_root / "saved"
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    result = runner.invoke(
+        cli, base_opts(tmp_path) + ["--results-dir", str(tmp_path / "r"), "backlog", "--library", str(lib)]
+    )
+    assert result.exit_code == 0 and captured["backlog"] == tmp_path / "r"
+
+
+def test_results_dir_cli_option_validation_and_help(tmp_path):
+    runner = CliRunner()
+    assert "--results-dir" in runner.invoke(cli, ["--help"]).output
+    result = runner.invoke(cli, base_opts(tmp_path) + ["--results-dir", "", "search", "--title", "T"])
+    assert result.exit_code == 1 and "results_dir" in result.output
+    result = runner.invoke(cli, base_opts(tmp_path) + ["--results-dir", "bad\npath", "search", "--title", "T"])
+    assert result.exit_code == 1 and "results_dir" in result.output
