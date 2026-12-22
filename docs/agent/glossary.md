@@ -92,3 +92,21 @@ _Avoid_: whitelist, format preference, extension filter
 A supported e-book extension named in the format list. A candidate whose filename extension is not
 an allowed format is never downloaded, with no fallback to another format.
 _Avoid_: permitted type, accepted extension, format mask
+
+## Search results storage
+
+**Search results archive**:
+The `.zip` or `.txt` file a search bot sends over DCC containing the result lines for one search
+query. Only downloaded archives are stored; chat-line search replies are not.
+_Avoid_: result file, dump, search log
+
+**Search results directory**:
+The directory where Bookarr saves downloaded search results archives and their parsed results
+listings. Configured as `search.results_dir`, overridden by the global `--results-dir` option, and
+defaulting to `searches` under the project root.
+_Avoid_: results output dir, downloads dir, results folder
+
+**Parsed results listing**:
+The JSON file saved beside a search results archive, containing the search metadata and every
+candidate parsed from the archive before owned-book and format filtering.
+_Avoid_: candidate dump, parsed file, report
