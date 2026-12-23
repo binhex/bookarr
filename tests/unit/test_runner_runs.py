@@ -93,6 +93,606 @@ def test_run_search_downloads_candidate_and_summary(tmp_path):
     assert not cfg.search.results_dir.exists()
 
 
+def test_run_search_retries_author_query_with_spaced_initials(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search tl swan":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "searchbot",
+                    target,
+                    "xdcc #101 Vi Keeland, Penelope Ward, TL Swan - All I Want For Christmas Is You.epub",
+                )
+            )
+        elif text == "@search t l swan":
+            irc.events.append(
+                IrcMessage(network, "searchbot", target, "xdcc #202 T L Swan - [Stanton 01] - Stanton Adore.epub")
+            )
+        elif text == "xdcc send #202":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("author", "tl swan")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("T L Swan", "Stanton Adore"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert ("undernet", "#Bookz", "@search tl swan") in irc.sent
+    assert ("undernet", "#Bookz", "@search t l swan") in irc.sent
+    assert summary.candidates == 2
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "T L Swan - Stanton Adore.epub").is_file()
+
+
+def test_run_search_falls_back_when_retry_has_no_matching_candidate(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search tl swan":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "searchbot",
+                    target,
+                    "xdcc #101 Vi Keeland, Penelope Ward, TL Swan - All I Want For Christmas Is You.epub",
+                )
+            )
+        elif text == "@search t l swan":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #202 Someone Else - Other.epub"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("author", "tl swan")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Vi Keeland", "All I Want For Christmas Is You"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 2
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
+
+
+def test_run_search_falls_back_when_retry_is_empty(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search tl swan":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "searchbot",
+                    target,
+                    "xdcc #101 Vi Keeland, Penelope Ward, TL Swan - All I Want For Christmas Is You.epub",
+                )
+            )
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("author", "tl swan")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Vi Keeland", "All I Want For Christmas Is You"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 1
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
+
+
+def test_run_search_owned_retry_match_falls_back_to_first_attempt(tmp_path):
+    cfg = make_config(tmp_path)
+    cfg.search.output_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.search.output_dir / "Owned.epub").write_bytes(b"corrupt")
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search tl swan":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "searchbot",
+                    target,
+                    "xdcc #101 Vi Keeland, Penelope Ward, TL Swan - All I Want For Christmas Is You.epub",
+                )
+            )
+        elif text == "@search t l swan":
+            irc.events.append(
+                IrcMessage(network, "searchbot", target, "xdcc #202 T L Swan - [Stanton 01] - Stanton Adore.epub")
+            )
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    def read_meta(path):
+        if path.name == "Owned.epub":
+            return ("T L Swan", "Stanton Adore")
+        return ("Vi Keeland", "All I Want For Christmas Is You")
+
+    summary = run_search(
+        cfg,
+        [Query("author", "tl swan")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.candidates == 2
+    assert summary.skipped_owned == 1
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
+
+
+def test_run_search_disallowed_format_retry_match_falls_back_to_first_attempt(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search tl swan":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "searchbot",
+                    target,
+                    "xdcc #101 Vi Keeland, Penelope Ward, TL Swan - All I Want For Christmas Is You.epub",
+                )
+            )
+        elif text == "@search t l swan":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #202 T L Swan - Stanton Adore.mobi"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("author", "tl swan")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Vi Keeland", "All I Want For Christmas Is You"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
+
+
+def test_run_search_retries_when_full_author_match_has_disallowed_format(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search tl swan":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 T L Swan - Stanton Adore.mobi"))
+        elif text == "@search t l swan":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #202 T L Swan - Stanton Adore.epub"))
+        elif text == "xdcc send #202":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("author", "tl swan")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("T L Swan", "Stanton Adore"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert ("undernet", "#Bookz", "@search t l swan") in irc.sent
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "T L Swan - Stanton Adore.epub").is_file()
+
+
+def test_run_search_full_author_list_matches_comma_coauthors_without_retry(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search TL Swan and Someone Long":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 TL Swan, Someone Long - A Book.epub"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("author", "TL Swan and Someone Long")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("TL Swan", "A Book"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert [text for _, _, text in irc.sent if text.startswith("@search")] == ["@search TL Swan and Someone Long"]
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "TL Swan - A Book.epub").is_file()
+
+
+def test_run_search_owned_full_match_on_first_attempt_still_retries(tmp_path):
+    cfg = make_config(tmp_path)
+    cfg.search.output_dir.mkdir(parents=True, exist_ok=True)
+    (cfg.search.output_dir / "Owned.epub").write_bytes(b"corrupt")
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search tl swan":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 T L Swan - Stanton Adore.epub"))
+        elif text == "@search t l swan":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #202 T L Swan - Dr Stanton.epub"))
+        elif text == "xdcc send #202":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    def read_meta(path):
+        if path.name == "Owned.epub":
+            return ("T L Swan", "Stanton Adore")
+        return ("T L Swan", "Dr Stanton")
+
+    summary = run_search(
+        cfg,
+        [Query("author", "tl swan")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert ("undernet", "#Bookz", "@search t l swan") in irc.sent
+    assert summary.skipped_owned == 1
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "T L Swan - Dr Stanton.epub").is_file()
+
+
+def test_run_search_never_retries_title_query_with_initials_token(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    summary = run_search(
+        cfg,
+        [Query("title", "TL")],
+        irc=irc,
+        repository=repo,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert [text for _, _, text in irc.sent if text.startswith("@search")] == ["@search TL"]
+    assert summary.candidates == 0 and summary.downloaded == 0
+
+
+def test_run_search_retry_send_failure_does_not_count_when_falling_back(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search tl swan":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "searchbot",
+                    target,
+                    "xdcc #101 Vi Keeland, Penelope Ward, TL Swan - All I Want For Christmas Is You.epub",
+                )
+            )
+        elif text == "@search t l swan":
+            raise IrcError("not connected")
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("author", "tl swan")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Vi Keeland", "All I Want For Christmas Is You"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.downloaded == 1
+    assert summary.failed_searches == 0
+    assert (cfg.search.output_dir / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
+
+
+def test_run_search_logs_disallowed_format_once_for_adopted_retry(tmp_path):
+    from loguru import logger
+
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search tl swan":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "searchbot",
+                    target,
+                    "xdcc #101 Vi Keeland, Penelope Ward, TL Swan - All I Want For Christmas Is You.epub",
+                )
+            )
+        elif text == "@search t l swan":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #202 T L Swan - Stanton Adore.epub"))
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #203 T L Swan - Other.mobi"))
+        elif text == "xdcc send #202":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    logged: list[str] = []
+    handler_id = logger.add(lambda m: logged.append(str(m)), level="DEBUG")
+    try:
+        summary = run_search(
+            cfg,
+            [Query("author", "tl swan")],
+            irc=irc,
+            repository=repo,
+            downloader=fake_download,
+            metadata_reader=lambda p: ("T L Swan", "Stanton Adore"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    finally:
+        logger.remove(handler_id)
+    drops = [line for line in logged if "dropping candidate with non-allowed format" in line and "Other.mobi" in line]
+    assert len(drops) == 1
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "T L Swan - Stanton Adore.epub").is_file()
+
+
+def test_run_search_adopted_retry_candidate_grouped_with_effective_query(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Roberts, JR":
+            irc.events.append(
+                IrcMessage(network, "searchbot", target, "xdcc #101 Roberts, JR and Jane Doe - First.epub")
+            )
+        elif text == "@search Roberts, J R":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #202 J R Roberts - Target.epub"))
+        elif text == "xdcc send #202":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("author", "Roberts, JR")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("J R Roberts", "Target"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "J R Roberts - Target.epub").is_file()
+
+
+def test_run_search_author_query_with_and_keeps_coauthor_match(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Terry Pratchett and Neil Gaiman":
+            irc.events.append(
+                IrcMessage("undernet", "searchbot", target, "xdcc #101 Terry Pratchett, Neil Gaiman - Good Omens.epub")
+            )
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("author", "Terry Pratchett and Neil Gaiman")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Terry Pratchett", "Good Omens"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert [text for _, _, text in irc.sent if text.startswith("@search")] == [
+        "@search Terry Pratchett and Neil Gaiman"
+    ]
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "Terry Pratchett - Good Omens.epub").is_file()
+
+
+def test_run_search_does_not_retry_when_author_query_matches(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search tl swan":
+            irc.events.append(
+                IrcMessage(network, "searchbot", target, "xdcc #101 T L Swan - [Stanton 01] - Stanton Adore.epub")
+            )
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    summary = run_search(
+        cfg,
+        [Query("author", "tl swan")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("T L Swan", "Stanton Adore"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert [text for _, _, text in irc.sent if text.startswith("@search")] == ["@search tl swan"]
+    assert summary.downloaded == 1
+
+
+def test_run_search_does_not_retry_when_author_query_has_no_variant(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Tolkien":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 Someone Else - Other.epub"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    summary = run_search(
+        cfg,
+        [Query("author", "Tolkien")],
+        irc=irc,
+        repository=repo,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert [text for _, _, text in irc.sent if text.startswith("@search")] == ["@search Tolkien"]
+    assert summary.downloaded == 0
+
+
 def test_run_search_skips_owned_and_serial_falls_back(tmp_path):
     cfg = make_config(tmp_path)
     cfg.search.output_dir.mkdir(parents=True, exist_ok=True)
@@ -179,6 +779,51 @@ def test_run_backlog_writes_into_existing_author_folder(tmp_path):
     assert summary.queries == 1 and summary.downloaded == 1
     assert (library / "Author" / "Meta Title.epub").read_bytes() == b"data"
     assert irc.available_channels() == [("undernet", "#Bookz")]
+
+
+def test_run_backlog_retries_author_query_with_spaced_initials(tmp_path):
+    cfg = make_config(tmp_path)
+    library = tmp_path / "lib"
+    (library / "TL Swan").mkdir(parents=True)
+    (library / "TL Swan" / "Owned.epub").write_bytes(b"corrupt")
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search TL Swan":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 Pepper Swan - A Little Merry.epub"))
+        elif text == "@search T L Swan":
+            irc.events.append(
+                IrcMessage(network, "searchbot", target, "xdcc #202 T L Swan - [Stanton 01] - Stanton Adore.epub")
+            )
+        elif text == "xdcc send #202":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    def read_meta(path):
+        return ("TL Swan", "Owned") if path.name == "Owned.epub" else ("TL Swan", "Stanton Adore")
+
+    summary = run_backlog(
+        cfg,
+        [library],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert [text for _, _, text in irc.sent if text.startswith("@search")] == ["@search TL Swan", "@search T L Swan"]
+    assert summary.downloaded == 1
+    assert (library / "TL Swan" / "Stanton Adore.epub").read_bytes() == b"data"
 
 
 def test_run_search_reports_failed_channels_and_unavailable_networks(tmp_path):

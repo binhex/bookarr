@@ -80,6 +80,47 @@ def _swapped_author_key(author: str) -> str:
     return _compact_name(" ".join(part for part in [given, surname, *suffixes] if part))
 
 
+def _segment_ends_with_initial(segment: str) -> bool:
+    last = segment.split()[-1].rstrip(".")
+    return len(last) == 1 and last.isalpha()
+
+
+def _comma_coauthor_names(normalized: str) -> list[str]:
+    segments = [segment.strip() for segment in normalized.split(",") if segment.strip()]
+    if len(segments) < 2:
+        return []
+    if any(len(segment.split()) < 2 or _segment_ends_with_initial(segment) for segment in segments):
+        return []
+    return segments
+
+
+def _comma_coauthor_keys(normalized: str) -> set[str]:
+    return {_compact_name(segment) for segment in _comma_coauthor_names(normalized)}
+
+
+def _author_names(value: str) -> list[str]:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    names: list[str] = []
+    for part in re.split(r"[&;]|\band\b", normalized):
+        author = part.strip()
+        if not author:
+            continue
+        comma_names = _comma_coauthor_names(author)
+        names.extend(comma_names if comma_names else [author])
+    return names
+
+
+def _single_author_keys(author: str) -> set[str]:
+    keys: set[str] = set()
+    direct = _compact_name(author)
+    if direct:
+        keys.add(direct)
+    swapped = _swapped_author_key(author)
+    if swapped:
+        keys.add(swapped)
+    return keys
+
+
 def _author_keys(value: str) -> set[str]:
     keys: set[str] = set()
     normalized = unicodedata.normalize("NFKC", value).casefold()
@@ -87,18 +128,52 @@ def _author_keys(value: str) -> set[str]:
         author = part.strip()
         if not author:
             continue
-        direct = _compact_name(author)
-        if direct:
-            keys.add(direct)
-        swapped = _swapped_author_key(author)
-        if swapped:
-            keys.add(swapped)
+        keys.update(_single_author_keys(author))
+        keys.update(_comma_coauthor_keys(author))
     return keys
 
 
 def author_matches(author_a: str, author_b: str) -> bool:
-    """Return whether two author names match ignoring comma surname-first order, punctuation and initials spacing."""
+    """Return whether two author names match ignoring comma surname-first order, punctuation and initials spacing.
+
+    Individual names within comma-separated coauthor lists are matched as well.
+    """
     return bool(_author_keys(author_a) & _author_keys(author_b))
+
+
+def _names_fully_match(names_a: list[str], names_b: list[str]) -> bool:
+    if not names_a or len(names_a) != len(names_b):
+        return False
+    matched: dict[int, int] = {}
+
+    def augment(index_a: int, seen: set[int]) -> bool:
+        for index_b, other in enumerate(names_b):
+            if index_b in seen or not author_matches(names_a[index_a], other):
+                continue
+            seen.add(index_b)
+            if index_b not in matched or augment(matched[index_b], seen):
+                matched[index_b] = index_a
+                return True
+        return False
+
+    return all(augment(index_a, set()) for index_a in range(len(names_a)))
+
+
+def _whole_author_keys(value: str) -> set[str] | None:
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    parts = [part.strip() for part in re.split(r"[&;]|\band\b", normalized) if part.strip()]
+    if len(parts) != 1:
+        return None
+    return _single_author_keys(parts[0])
+
+
+def author_matches_full(author_a: str, author_b: str) -> bool:
+    """Return whether two author strings name the same complete set of authors."""
+    if _names_fully_match(_author_names(author_a), _author_names(author_b)):
+        return True
+    whole_a = _whole_author_keys(author_a)
+    whole_b = _whole_author_keys(author_b)
+    return whole_a is not None and whole_b is not None and bool(whole_a & whole_b)
 
 
 def strip_trailing_annotations(value: str) -> str:
@@ -116,6 +191,15 @@ def strip_trailing_annotations(value: str) -> str:
 def _clean_filename_parts(author: str | None, title: str) -> tuple[str | None, str]:
     cleaned_author = strip_trailing_annotations(author).strip() if author else None
     return cleaned_author or None, strip_trailing_annotations(title).strip()
+
+
+def strip_repeated_trailing_author(author: str, title: str) -> str:
+    """Drop a trailing hyphen segment that repeats the parsed author."""
+    parts = re.split(_SEPARATOR, title)
+    if len(parts) > 1 and author_matches_full(parts[-1], author):
+        stripped = " - ".join(parts[:-1]).strip()
+        return stripped or title
+    return title
 
 
 def _split_by_author(cleaned: str) -> tuple[str, str] | None:
@@ -176,7 +260,8 @@ def split_filename_stem(stem: str) -> tuple[str | None, str]:
     if separator is not None:
         author = cleaned[: separator.start()].strip() or None
         title = _strip_leading_title_tags(cleaned[separator.end() :].strip())
-        return _clean_filename_parts(author, title)
+        cleaned_author, cleaned_title = _clean_filename_parts(author, title)
+        return cleaned_author, strip_repeated_trailing_author(cleaned_author or "", cleaned_title)
     by_split = _split_by_author(cleaned)
     if by_split is not None:
         return _clean_filename_parts(by_split[0], by_split[1])

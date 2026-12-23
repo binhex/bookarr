@@ -216,6 +216,26 @@ def candidate_matches_query(candidate: Candidate, query: Query) -> bool:
     return normalize_text(candidate.title) == normalize_text(query.value)
 
 
+def author_query_variant(value: str) -> str | None:
+    """Return an author query with initials-like short ASCII tokens split, or None."""
+    parts: list[str] = []
+    changed = False
+    for token in value.split():
+        folded = token.casefold()
+        if (
+            token.isascii()
+            and token.isalpha()
+            and 2 <= len(token) <= 3
+            and folded != "and"
+            and (token.isupper() or not any(vowel in folded for vowel in "aeiouy"))
+        ):
+            parts.extend(token)
+            changed = True
+        else:
+            parts.append(token)
+    return " ".join(parts) if changed else None
+
+
 def filter_allowed_formats(candidates: Sequence[Candidate], formats: Sequence[str]) -> list[Candidate]:
     """Return candidates whose format is in the Format list of Allowed format extensions, preserving input order."""
     allowed = {fmt.lower() for fmt in formats}

@@ -217,7 +217,8 @@ can be unit-tested with fakes.
 - Normalization: drop the file extension; Unicode NFKC; casefold; replace `&` with `and`; strip
   punctuation and replace it with a space; collapse whitespace; trim. Articles are kept.
 - A library book's title/author come from embedded metadata when both exist; otherwise from
-  filename parsing: folder layout `Author/Title.ext` gives author and title; flat filename
+  filename parsing: folder layout `Author/Title.ext` gives author and title, with a trailing
+  `- <author>` segment that repeats the folder author dropped from the title; flat filename
   fallback shares filename parsing with search results: underscores become spaces, trailing
   format annotations such as `(epub)`, `(UK)` or `[retail]` are stripped from the whole stem and
   from parsed titles/authors, leading `[Tag]` prefixes and pipe-separated hex hash prefixes are
@@ -225,20 +226,36 @@ can be unit-tested with fakes.
   contain ` - `) gives author/title, title-only `Series - [Tag] - Title` yields unknown author
   only when the prefix contains a digit or starts with `[` (and no `,`/`&`/`;`), and otherwise
   `Author - Title.ext` / `Author_-_Title.ext` splits on the first whitespace-hyphen-whitespace
-  separator with any leading `[Tag] - ` segment(s) dropped from the title. When none apply the
+  separator with any leading `[Tag] - ` segment(s) dropped from the title and a trailing
+  `- <author>` segment that repeats the parsed author dropped from the title. When none apply the
   cleaned stem is the title with unknown author. `Title by Author` (both library fallback and
   search results) is parsed only when both title and author have at least two words and the
   author does not start with a stopword. Unrecognised layouts are logged and skipped.
 - A candidate is an **owned book** when its normalized title equals an existing book's normalized
   title AND their authors match with order- and initials-tolerant alphanumeric keys (split on
-  `&`, `;` and the word `and`, with `Last, First` keys added alongside the original, all Unicode
-  NFKC-folded) or either side has no author. Otherwise it is a **missing book**.
+  `&`, `;`, the word `and` and comma-separated co-author lists when every non-empty segment has at
+  least two name words and does not end with a single-letter initial, with `Last, First` keys added
+  alongside the original, all Unicode NFKC-folded) or either side has no author. Otherwise it is a
+  **missing book**.
 
 ### Search mode
 
 - For each `--author` query, candidates whose parsed author matches the query author through the
   same author matching are considered; candidates whose author is unknown never match an author
-  query. One pack per distinct normalized title is requested.
+  query. One pack per distinct normalized title is requested. When no eligible (allowed-format,
+  unowned) candidate matches the full author string (comma co-author matches do not count) and the
+  query has an initials-like ASCII token of two or three letters (all uppercase, or containing no
+  vowels `a,e,i,o,u,y`, and not `and`), Bookarr retries the author query with each such token split
+  into spaced letters
+  (for example `tl swan` becomes `t l swan`). Full-author matching compares the complete author
+  lists after normalising `&`, `;`, `and` and comma co-author separators; a surname-first comma
+  spelling with a compound surname (for example `Le Guin, Ursula K.`) is also compared as one
+  author. Retry results replace the first attempt only when the retry contains an eligible
+  (allowed-format, unowned) candidate matching the retry query; otherwise the first attempt is kept.
+  Adopted retry results are grouped against the retry query; first-attempt results against the
+  original query. Failures from a discarded retry do not count toward `failed_searches`. Both
+  attempts' parsed candidates count toward `candidates=` and `skipped_owned`. Title queries never
+  retry.
 - For each `--title` query, candidates whose normalized title exactly equals the normalized query
   title are considered. Each `--author` value and each `--title` value is an independent query (no
   author/title pairing or cross-product). One pack per requested title is requested.

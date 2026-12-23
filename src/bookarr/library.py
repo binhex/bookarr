@@ -18,6 +18,7 @@ from bookarr.normalize import (
     is_normalized_match,
     normalize_text,
     split_filename_stem,
+    strip_repeated_trailing_author,
     strip_trailing_annotations,
 )
 
@@ -142,7 +143,9 @@ def parse_filename_metadata(path: Path, library_root: Path) -> tuple[str | None,
     """Return (author, title) derived from the file's path within the library."""
     relative = path.relative_to(library_root)
     if len(relative.parts) >= 2:
-        return relative.parts[0], strip_trailing_annotations(path.stem)
+        author = relative.parts[0]
+        title = strip_trailing_annotations(path.stem)
+        return author, strip_repeated_trailing_author(author, title)
     return split_filename_stem(path.stem)
 
 

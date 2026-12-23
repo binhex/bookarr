@@ -75,6 +75,10 @@ def test_parse_filename_metadata_layouts(tmp_path):
     assert parse_filename_metadata(root / "Author" / "Title.epub", root) == ("Author", "Title")
     assert parse_filename_metadata(root / "Author - Title.epub", root) == ("Author", "Title")
     assert parse_filename_metadata(root / "Title.epub", root) == (None, "Title")
+    assert parse_filename_metadata(root / "Rowling, J. K." / "The Ickabog - Rowling, J. K..epub", root) == (
+        "Rowling, J. K.",
+        "The Ickabog",
+    )
 
 
 def test_scan_library_metadata_fallback_authors_folders_and_owned(tmp_path):

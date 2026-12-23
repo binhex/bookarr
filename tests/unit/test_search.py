@@ -12,6 +12,7 @@ from bookarr.search import (
     Candidate,
     ChannelSearchState,
     Query,
+    author_query_variant,
     build_candidate_groups,
     candidate_matches_query,
     default_parse_result,
@@ -68,6 +69,26 @@ def test_channel_state_custom_pattern_and_auto_detect():
     assert auto.parse(msg("xdcc #6 Second.epub", sender="boty")) is None
     restricted = ChannelSearchState(ChannelConfig("#Bookz", "undernet", search_bot="realbot"))
     assert restricted.parse(msg("xdcc #9 Nope.epub", sender="other")) is None
+
+
+def test_author_query_variant_skips_separator_and_ordinary_short_names():
+    assert author_query_variant("Terry Pratchett and Neil Gaiman") is None
+    assert author_query_variant("TL AND Swan") == "T L AND Swan"
+    assert author_query_variant("AND") is None
+    assert author_query_variant("Dan Brown") is None
+    assert author_query_variant("Sly") is None
+    assert author_query_variant("Ursula Le Guin") is None
+    assert author_query_variant("Ali Hazelwood") is None
+    assert author_query_variant("AJ Smith") == "A J Smith"
+
+
+def test_author_query_variant_spaces_short_alphabetic_tokens():
+    assert author_query_variant("tl swan") == "t l swan"
+    assert author_query_variant("JK Rowling") == "J K Rowling"
+    assert author_query_variant("jrr tolkien") == "j r r tolkien"
+    assert author_query_variant("Stephen King") is None
+    assert author_query_variant("T.L. Swan") is None
+    assert author_query_variant("") is None
 
 
 def test_candidate_query_matching_and_groups():
@@ -243,6 +264,21 @@ def test_annotated_live_result_matches_title_query_and_owned_book():
     groups = build_candidate_groups(Query("title", "The Ickabog"), candidates, [])
     assert len(groups) == 1 and groups[0].candidates == (candidates[0],)
     owned = [OwnedBook(Path("/lib/ickabog.epub"), "The Ickabog", "J K Rowling", ".epub")]
+    assert build_candidate_groups(Query("title", "The Ickabog"), candidates, owned) == []
+
+
+def test_live_result_with_trailing_repeated_author_matches_title_and_ownership():
+    candidates = parse_search_results_text(
+        "!Bsk Rowling, J. K. - The Ickabog - Rowling, J. K_.epub  ::INFO:: 89.3MB\n",
+        network="undernet",
+        channel="#Bookz",
+    )
+    assert len(candidates) == 1
+    assert candidates[0].title == "The Ickabog"
+    assert candidates[0].author == "Rowling, J. K."
+    groups = build_candidate_groups(Query("title", "The Ickabog"), candidates, [])
+    assert len(groups) == 1 and groups[0].candidates == (candidates[0],)
+    owned = [OwnedBook(Path("/lib/ickabog.epub"), "The Ickabog", "J. K. Rowling", ".epub")]
     assert build_candidate_groups(Query("title", "The Ickabog"), candidates, owned) == []
 
 

@@ -7,11 +7,14 @@ import pytest
 from bookarr.library import OwnedBook, is_owned, parse_filename_metadata
 from bookarr.normalize import (
     SUPPORTED_EXTENSIONS,
+    author_matches,
+    author_matches_full,
     candidate_format,
     is_normalized_match,
     normalize_text,
     sanitize_filename,
     split_filename_stem,
+    strip_repeated_trailing_author,
     strip_supported_extension,
 )
 
@@ -51,6 +54,10 @@ def test_is_normalized_match_author_rules():
 def test_split_filename_stem():
     assert split_filename_stem("Author - Title") == ("Author", "Title")
     assert split_filename_stem("Author - Title - Part 2") == ("Author", "Title - Part 2")
+    assert split_filename_stem("Rowling, J. K. - The Ickabog - Rowling, J. K_") == (
+        "Rowling, J. K.",
+        "The Ickabog",
+    )
     assert split_filename_stem("Just a title") == (None, "Just a title")
     assert split_filename_stem("McAndrew,_James_-_Roswell_Report") == ("McAndrew, James", "Roswell Report")
     assert split_filename_stem("James,_E._L._-_Fifty_Shades_of_Grey") == (
@@ -131,6 +138,102 @@ def test_split_filename_stem():
         None,
         "brave vessel the true tale",
     )
+
+
+def test_strip_repeated_trailing_author_never_returns_empty_title():
+    assert strip_repeated_trailing_author("Author", " - Author") == " - Author"
+
+
+def test_split_filename_stem_does_not_strip_title_ending_with_coauthor():
+    assert split_filename_stem("Vi Keeland, Penelope Ward - Title - Penelope Ward") == (
+        "Vi Keeland, Penelope Ward",
+        "Title - Penelope Ward",
+    )
+
+
+def test_author_matches_comma_separated_coauthors():
+    authors = (
+        "Vi Keeland, Penelope Ward, Samantha Young, Aurora Rose Reynolds, Lani Lynn Vale, TL Swan, Natasha Madison"
+    )
+    assert author_matches(authors, "TL Swan")
+    assert author_matches(authors, "Penelope Ward")
+    assert not author_matches(authors, "Stephen King")
+    assert not author_matches("Rowling, J. K.", "Rowling")
+    assert author_matches("Rowling, J. K.", "J K Rowling")
+
+
+def test_author_matches_initialed_coauthors_but_not_surname_fragments():
+    assert author_matches("Vi Keeland, J. D. Robb", "J D Robb")
+    assert author_matches("Vi Keeland, T L Swan", "tl swan")
+    assert not author_matches("Smith, John Michael", "John Michael")
+    assert author_matches("Smith, John Michael", "John Michael Smith")
+    assert not author_matches("Rowling, J. K.", "Rowling")
+    assert author_matches("Rowling, J. K.", "J K Rowling")
+
+
+def test_author_matches_full_compares_complete_author_sets():
+    assert author_matches_full("TL Swan and Someone Long", "TL Swan, Someone Long")
+    assert not author_matches_full("TL Swan", "TL Swan and Someone Long")
+    assert not author_matches_full("Vi Keeland, Penelope Ward, TL Swan", "TL Swan")
+    assert author_matches_full("J. D. Robb, Vi Keeland", "Vi Keeland, J. D. Robb")
+    assert author_matches_full("Rowling, J. K.", "J K Rowling")
+    assert not author_matches_full("Rowling, J. K.", "Rowling")
+
+
+def test_author_matches_comma_list_ignores_empty_segments():
+    assert author_matches("Vi Keeland, Penelope Ward, and TL Swan", "Penelope Ward")
+    assert author_matches("Vi Keeland, Penelope Ward, and TL Swan", "Vi Keeland")
+    assert author_matches("Vi Keeland, Penelope Ward, TL Swan,", "Penelope Ward")
+    assert author_matches_full("Vi Keeland, Penelope Ward, and TL Swan", "Vi Keeland, Penelope Ward, TL Swan")
+
+
+def test_author_matches_apostrophe_and_hyphen_surnames_are_single_words():
+    assert not author_matches("O'Reilly, J. K.", "O'Reilly")
+    assert not author_matches("O'Reilly, J. K.", "J. K.")
+    assert not author_matches("Smith-Jones, John Paul", "John Paul")
+    assert author_matches_full("O'Reilly, J. K.", "J K O'Reilly")
+
+
+def test_author_matches_full_handles_compound_surnames():
+    assert author_matches_full("Le Guin, Ursula K.", "Ursula K. Le Guin")
+    assert author_matches_full("Ursula K. Le Guin", "Le Guin, Ursula K.")
+    assert not author_matches_full("Le Guin, Ursula K.", "Le Guin")
+    assert not author_matches("Le Guin, Ursula K.", "Le Guin")
+    assert not author_matches("Le Guin, Ursula K.", "Ursula K.")
+    assert author_matches_full("Le Guin, Ursula K. and Someone Else", "Ursula K. Le Guin and Someone Else")
+    assert author_matches_full("Van Vogt, A. E.", "A. E. van Vogt")
+    assert not author_matches_full("Vi Keeland, Penelope Ward", "Penelope Ward")
+    assert split_filename_stem("Le Guin, Ursula K. - The Left Hand of Darkness - Ursula K. Le Guin") == (
+        "Le Guin, Ursula K.",
+        "The Left Hand of Darkness",
+    )
+    assert split_filename_stem("Le Guin, Ursula K. and Someone Else - Book - Ursula K. Le Guin and Someone Else") == (
+        "Le Guin, Ursula K. and Someone Else",
+        "Book",
+    )
+
+
+def test_author_matches_full_handles_many_repeated_overlapping_names():
+    count = 12
+    authors_a = " and ".join(["Smith, John"] * (count - 1) + ["Smith John"])
+    authors_b = " and ".join(["Smith John"] + ["John Smith"] * (count - 1))
+    assert author_matches_full(authors_a, authors_b)
+
+
+def test_author_matches_full_is_order_independent_with_overlapping_keys():
+    authors_a = "Smith, John and Smith John"
+    authors_b = "Smith, John and John Smith"
+    assert author_matches_full(authors_a, authors_b)
+    assert author_matches_full(authors_b, authors_a)
+    assert author_matches_full(authors_a, "Smith John and John Smith")
+    assert author_matches_full("Smith John and John Smith", authors_a)
+
+
+def test_author_matches_full_ignores_comma_coauthor_splitting():
+    authors = "Vi Keeland, Penelope Ward, TL Swan"
+    assert not author_matches_full(authors, "TL Swan")
+    assert author_matches_full("T L Swan", "tl swan")
+    assert author_matches_full("Rowling, J. K.", "J K Rowling")
 
 
 def test_is_normalized_match_author_order_and_initials():

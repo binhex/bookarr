@@ -21,12 +21,20 @@ from loguru import logger
 from bookarr.db import PackSpec
 from bookarr.events import IrcMessage
 from bookarr.library import OwnedBook, is_owned, read_metadata, read_metadata_creators, scan_library
-from bookarr.normalize import SUPPORTED_EXTENSIONS, normalize_text, sanitize_filename
+from bookarr.normalize import (
+    SUPPORTED_EXTENSIONS,
+    author_matches_full,
+    candidate_format,
+    normalize_text,
+    sanitize_filename,
+)
 from bookarr.queue import RequestClass, RequestPacer
 from bookarr.search import (
     ChannelSearchState,
     Query,
+    author_query_variant,
     build_candidate_groups,
+    candidate_matches_query,
     filter_allowed_formats,
     parse_search_results_text,
 )
@@ -1006,6 +1014,61 @@ def _collect_candidates(
     return candidates
 
 
+def _eligible_query_candidates(
+    candidates: Sequence[Candidate],
+    allowed_formats: set[str],
+    owned_books: Sequence[OwnedBook],
+) -> list[Candidate]:
+    return [
+        candidate
+        for candidate in candidates
+        if candidate_format(candidate.filename) in allowed_formats
+        and not is_owned(candidate.title, candidate.author, owned_books)
+    ]
+
+
+def _collect_query_candidates(
+    config: AppConfig,
+    query: Query,
+    irc: IrcGateway,
+    pacer: RequestPacer,
+    states: dict[tuple[str, str], ChannelSearchState],
+    clock: Callable[[], float],
+    summary: RunSummary,
+    owned_books: Sequence[OwnedBook],
+) -> tuple[list[Candidate], Query]:
+    """Collect candidates for one query, retrying author queries without a full match and falling back when the retry has no matching result.
+
+    Returns the candidate list and the query used to collect it for grouping.
+    """
+    candidates = _collect_candidates(config, query, irc, pacer, states, clock, summary)
+    summary.candidates += len(candidates)
+    summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
+    if query.kind != "author":
+        return candidates, query
+    allowed_formats = {fmt.lower() for fmt in config.download.formats}
+    eligible = _eligible_query_candidates(candidates, allowed_formats, owned_books)
+    has_full_author_match = any(
+        candidate.author is not None and author_matches_full(candidate.author, query.value) for candidate in eligible
+    )
+    if has_full_author_match:
+        return candidates, query
+    variant = author_query_variant(query.value)
+    if variant is None:
+        return candidates, query
+    retry_query = Query("author", variant)
+    logger.info("retrying author search with spaced initials: query={!r} retry={!r}", query.value, variant)
+    failures_before_retry = summary.failed_searches
+    retry_candidates = _collect_candidates(config, retry_query, irc, pacer, states, clock, summary)
+    summary.candidates += len(retry_candidates)
+    summary.skipped_owned += sum(1 for c in retry_candidates if is_owned(c.title, c.author, owned_books))
+    retry_eligible = _eligible_query_candidates(retry_candidates, allowed_formats, owned_books)
+    if any(candidate_matches_query(candidate, retry_query) for candidate in retry_eligible):
+        return retry_candidates, retry_query
+    summary.failed_searches = failures_before_retry
+    return candidates, query
+
+
 def _record_group_success(
     candidate: Candidate,
     result: PackResult,
@@ -1099,13 +1162,13 @@ def run_search(
         irc.connect_all()
         for query in queries:
             summary.queries += 1
-            candidates = _collect_candidates(config, query, irc, pacer, states, clock, summary)
-            summary.candidates += len(candidates)
-            summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
+            candidates, matched_query = _collect_query_candidates(
+                config, query, irc, pacer, states, clock, summary, owned_books
+            )
             candidates = filter_allowed_formats(candidates, config.download.formats)
             scores = repository.user_scores() if config.search.prioritize_good_users else None
             groups = build_candidate_groups(
-                query, candidates, owned_books, user_scores=scores, allowed_formats=config.download.formats
+                matched_query, candidates, owned_books, user_scores=scores, allowed_formats=config.download.formats
             )
             _execute_groups(
                 config,
@@ -1156,13 +1219,13 @@ def _process_backlog_author(
 ) -> None:
     summary.queries += 1
     query = Query("author", author)
-    candidates = _collect_candidates(config, query, irc, pacer, states, clock, summary)
-    summary.candidates += len(candidates)
-    summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
+    candidates, matched_query = _collect_query_candidates(
+        config, query, irc, pacer, states, clock, summary, owned_books
+    )
     candidates = filter_allowed_formats(candidates, config.download.formats)
     scores = repository.user_scores() if config.search.prioritize_good_users else None
     groups = build_candidate_groups(
-        query, candidates, owned_books, user_scores=scores, allowed_formats=config.download.formats
+        matched_query, candidates, owned_books, user_scores=scores, allowed_formats=config.download.formats
     )
     fallback_folder = library_path / sanitize_filename(_display_component(author))
     author_dir = index.author_folders.get(normalize_text(author), fallback_folder)
