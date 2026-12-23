@@ -111,3 +111,22 @@ _Avoid_: results output dir, downloads dir, results folder
 The JSON file saved beside a search results archive, containing the search metadata and every
 candidate parsed from the archive before owned-book and format filtering.
 _Avoid_: candidate dump, parsed file, report
+
+## Download destinations
+
+**Download directory**:
+The base directory for search-mode downloads of e-books. Configured as `search.output_dir`
+(default `downloads`, resolved against the project root), overridden for search mode by
+`search --output-dir`. Backlog-mode downloads are written inside each library path instead.
+_Avoid_: output folder, download root, destination dir
+
+**Download path pattern**:
+The template that builds the path of a downloaded e-book below the Download directory. Configured as
+`search.output_pattern` (default `%a/%a - %t.%e`) and overridden by the global `--output-pattern`
+option. Its tokens are `%a` (author), `%t` (title) and `%e` (lowercase extension without the leading
+dot), plus `%%` for a literal percent sign; only those are recognised and `%e` is required. In search
+mode the whole pattern resolves below the Download directory; in backlog mode only its final
+`/`-separated segment applies inside the library's author folder. Author and title values are
+sanitised as single path components, while the pattern's literal text is used as written (including
+`..` segments and a leading `/`).
+_Avoid_: output format, filename format, naming template
