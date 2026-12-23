@@ -73,12 +73,38 @@ def test_read_metadata_mobi_extracts_then_cleans_temp(tmp_path, monkeypatch):
 def test_parse_filename_metadata_layouts(tmp_path):
     root = tmp_path / "lib"
     assert parse_filename_metadata(root / "Author" / "Title.epub", root) == ("Author", "Title")
+    assert parse_filename_metadata(root / "Author" / "Author - Title.epub", root) == ("Author", "Title")
+    assert parse_filename_metadata(root / "Author One, Author Two" / "Author One, Author Two - Title.epub", root) == (
+        "Author One, Author Two",
+        "Title",
+    )
+    assert parse_filename_metadata(root / "Author One" / "Author One, Author Two - Title.epub", root) == (
+        "Author One",
+        "Title",
+    )
+    assert parse_filename_metadata(root / "Author One, Author Two" / "Author One - Title.epub", root) == (
+        "Author One, Author Two",
+        "Title",
+    )
+    assert parse_filename_metadata(root / "Stephen King" / "The Long Walk by Stephen King.epub", root) == (
+        "Stephen King",
+        "The Long Walk",
+    )
     assert parse_filename_metadata(root / "Author - Title.epub", root) == ("Author", "Title")
     assert parse_filename_metadata(root / "Title.epub", root) == (None, "Title")
     assert parse_filename_metadata(root / "Rowling, J. K." / "The Ickabog - Rowling, J. K..epub", root) == (
         "Rowling, J. K.",
         "The Ickabog",
     )
+
+
+def test_scan_library_metadata_fallback_nested_default_layout(tmp_path):
+    lib = tmp_path / "lib"
+    (lib / "Author").mkdir(parents=True)
+    (lib / "Author" / "Author - Title.epub").write_text("broken", encoding="utf-8")
+    index = scan_library(lib)
+    assert [(b.title, b.author) for b in index.books] == [("Title", "Author")]
+    assert is_owned("Title", "Author", index.books)
 
 
 def test_scan_library_metadata_fallback_authors_folders_and_owned(tmp_path):

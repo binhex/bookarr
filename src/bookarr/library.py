@@ -15,6 +15,7 @@ from pypdf import PdfReader
 
 from bookarr.normalize import (
     SUPPORTED_EXTENSIONS,
+    author_matches,
     is_normalized_match,
     normalize_text,
     split_filename_stem,
@@ -144,6 +145,9 @@ def parse_filename_metadata(path: Path, library_root: Path) -> tuple[str | None,
     relative = path.relative_to(library_root)
     if len(relative.parts) >= 2:
         author = relative.parts[0]
+        parsed_author, parsed_title = split_filename_stem(path.stem)
+        if parsed_author is not None and author_matches(parsed_author, author):
+            return author, parsed_title
         title = strip_trailing_annotations(path.stem)
         return author, strip_repeated_trailing_author(author, title)
     return split_filename_stem(path.stem)

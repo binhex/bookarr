@@ -34,6 +34,7 @@ def test_defaults_match_spec(tmp_path):
     assert (cfg.retry.pack_retries, cfg.retry.pack_backoff_seconds) == (3, 10.0)
     assert (cfg.retry.join_retries, cfg.retry.join_backoff_seconds) == (3, 30.0)
     assert cfg.search.output_dir == tmp_path / "downloads"
+    assert cfg.search.output_pattern == "%a/%a - %t.%e"
     assert cfg.search.results_dir == tmp_path / "searches"
     assert cfg.logging.path == tmp_path / "logs" / "bookarr.log"
     assert cfg.database.path == tmp_path / "db" / "Bookarr.db"
@@ -402,9 +403,16 @@ def test_ensure_default_config_writes_full_plain_defaults(tmp_path):
         set(channel) == {"name", "network", "search_command", "search_bot", "result_pattern"}
         for channel in raw["irc"]["channels"]
     )
-    assert raw["search"] == {"output_dir": "downloads", "results_dir": "searches", "prioritize_good_users": True}
+    assert raw["search"] == {
+        "output_dir": "downloads",
+        "output_pattern": "%a/%a - %t.%e",
+        "results_dir": "searches",
+        "prioritize_good_users": True,
+    }
     search_block = text.split("search:\n", 1)[1].split("download:\n", 1)[0]
-    assert search_block.index("output_dir: downloads") < search_block.index("results_dir: searches")
+    assert (
+        search_block.index("output_dir:") < search_block.index("output_pattern:") < search_block.index("results_dir:")
+    )
     assert raw["wait"] == {
         "search_seconds": 10.0,
         "download_seconds": 10.0,
@@ -665,3 +673,75 @@ def test_search_rejects_unknown_key_after_results_dir(tmp_path):
     path.write_text("search:\n  results_dir: saved\n  bogus: 1\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="unknown key\\(s\\) in search: bogus"):
         load_config(str(path), project_root=tmp_path)
+
+
+def test_search_output_pattern_default_custom_and_deep_merge(tmp_path):
+    (tmp_path / "configs").mkdir()
+    config_file = tmp_path / "configs" / "bookarr.yaml"
+    config_file.write_text(
+        yaml.safe_dump({"search": {"output_pattern": "%a/%t by %a.%e", "output_dir": "books"}}),
+        encoding="utf-8",
+    )
+    cfg = load_config(None, project_root=tmp_path)
+    assert cfg.search.output_pattern == "%a/%t by %a.%e"
+    assert cfg.search.output_dir == tmp_path / "books"
+    config_file.write_text("search:\n  output_dir: books\n", encoding="utf-8")
+    cfg = load_config(None, project_root=tmp_path)
+    assert cfg.search.output_pattern == "%a/%a - %t.%e"
+    assert cfg.search.output_dir == tmp_path / "books"
+
+
+@pytest.mark.parametrize("bad", ["", "   ", 5, True, None, "a\nb"])
+def test_search_output_pattern_rejects_invalid_values(tmp_path, bad):
+    path = tmp_path / "bad.yaml"
+    path.write_text(yaml.safe_dump({"search": {"output_pattern": bad}}), encoding="utf-8")
+    with pytest.raises(ConfigError, match="search.output_pattern"):
+        load_config(str(path), project_root=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["%x/%e", "%A/%e", "%a/%t", "%a/%e/", "%a/%%e", "%a - %t.%e%"],
+)
+def test_search_output_pattern_grammar_errors(tmp_path, bad):
+    path = tmp_path / "bad.yaml"
+    path.write_text(yaml.safe_dump({"search": {"output_pattern": bad}}), encoding="utf-8")
+    with pytest.raises(ConfigError, match="search.output_pattern"):
+        load_config(str(path), project_root=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "good",
+    ["%a/%t by %a.%e", "%e", "%a 100%% - %t.%e", "%e/%a/%t.%e", "%%a/%e"],
+)
+def test_search_output_pattern_accepts_valid_patterns(tmp_path, good):
+    path = tmp_path / "cfg.yaml"
+    path.write_text(yaml.safe_dump({"search": {"output_pattern": good}}), encoding="utf-8")
+    assert load_config(str(path), project_root=tmp_path).search.output_pattern == good
+
+
+def test_search_output_pattern_error_names_unsupported_token(tmp_path):
+    path = tmp_path / "bad.yaml"
+    path.write_text(yaml.safe_dump({"search": {"output_pattern": "%a/%T.%e"}}), encoding="utf-8")
+    with pytest.raises(ConfigError, match="search.output_pattern.*unsupported token '%T'"):
+        load_config(str(path), project_root=tmp_path)
+
+
+def test_output_pattern_override_replaces_only_pattern(tmp_path):
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "bookarr.yaml").write_text(
+        yaml.safe_dump({"search": {"output_dir": "books", "output_pattern": "%a/%t.%e", "results_dir": "yamlresults"}}),
+        encoding="utf-8",
+    )
+    cfg = load_config(None, project_root=tmp_path, overrides=ConfigOverrides(output_pattern="%t - %a.%e"))
+    assert cfg.search.output_pattern == "%t - %a.%e"
+    assert cfg.search.output_dir == tmp_path / "books"
+    assert cfg.search.results_dir == tmp_path / "yamlresults"
+    for bad in ("", "%x/%e", "%a/%t"):
+        with pytest.raises(ConfigError, match="output_pattern"):
+            load_config(None, project_root=tmp_path, overrides=ConfigOverrides(output_pattern=bad))
+
+
+def test_output_pattern_rejects_lone_surrogate(tmp_path):
+    with pytest.raises(ConfigError, match="output_pattern must be valid UTF-8"):
+        load_config(None, project_root=tmp_path, overrides=ConfigOverrides(output_pattern="%a/\udcff.%e"))

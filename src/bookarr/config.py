@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import yaml
 from apscheduler.triggers.cron import CronTrigger
 
-from bookarr.normalize import SUPPORTED_EXTENSIONS
+from bookarr.normalize import SUPPORTED_EXTENSIONS, sanitize_filename
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 _DEFAULT_PORT = 6667
 _DEFAULT_SEARCH_COMMAND = "@search {query}"
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR"})
+_PATTERN_PIECE = re.compile(r"%%|%[ate]|[^%]+|%")
 
 _DEFAULTS: dict[str, Any] = {
     "irc": {
@@ -51,7 +52,12 @@ _DEFAULTS: dict[str, Any] = {
             },
         ],
     },
-    "search": {"output_dir": "downloads", "results_dir": "searches", "prioritize_good_users": True},
+    "search": {
+        "output_dir": "downloads",
+        "output_pattern": "%a/%a - %t.%e",
+        "results_dir": "searches",
+        "prioritize_good_users": True,
+    },
     "download": {"formats": ["epub"]},
     "wait": {
         "search_seconds": 10.0,
@@ -107,9 +113,10 @@ class IrcConfig:
 
 @dataclass(frozen=True)
 class SearchConfig:
-    """Search mode output directory, saved search results directory and candidate-ranking settings."""
+    """Search mode output directory, output path pattern, results directory and candidate-ranking settings."""
 
     output_dir: Path
+    output_pattern: str
     results_dir: Path
     prioritize_good_users: bool = True
 
@@ -186,6 +193,7 @@ class ConfigOverrides:
     nick: str | None = None
     formats: str | None = None
     results_dir: str | None = None
+    output_pattern: str | None = None
 
 
 def resolve_config_path(config_path: str | None, *, project_root: Path) -> Path:
@@ -554,11 +562,114 @@ def _parse_irc(value: Any) -> IrcConfig:
 
 def _parse_search(value: Any, project_root: Path) -> SearchConfig:
     section = _as_mapping(value, "search")
-    _check_keys(section, {"output_dir", "results_dir", "prioritize_good_users"}, "search")
+    _check_keys(section, {"output_dir", "output_pattern", "results_dir", "prioritize_good_users"}, "search")
     output_dir = _resolve_path(section.get("output_dir"), "search.output_dir", project_root)
+    output_pattern = validate_output_pattern(section.get("output_pattern"), "search.output_pattern")
     results_dir = _resolve_path(section.get("results_dir"), "search.results_dir", project_root)
     prioritize = _as_bool(section.get("prioritize_good_users", True), "search.prioritize_good_users")
-    return SearchConfig(output_dir=output_dir, results_dir=results_dir, prioritize_good_users=prioritize)
+    return SearchConfig(
+        output_dir=output_dir,
+        output_pattern=output_pattern,
+        results_dir=results_dir,
+        prioritize_good_users=prioritize,
+    )
+
+
+def _validate_pattern_tokens(value: str, name: str) -> list[str]:
+    pieces: list[str] = []
+    for match in _PATTERN_PIECE.finditer(value):
+        piece = match.group()
+        if piece == "%":
+            token = value[match.start() : match.start() + 2]
+            raise ConfigError(f"{name} contains an unsupported token '{token}'")
+        pieces.append(piece)
+    return pieces
+
+
+def validate_output_pattern(value: Any, name: str) -> str:
+    """Validate a download path pattern and return it unchanged."""
+    if not isinstance(value, str):
+        raise ConfigError(f"{name} must be a string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ConfigError(f"{name} must be valid UTF-8") from exc
+    reject_controls(value, name)
+    if not value.strip():
+        raise ConfigError(f"{name} must not be empty")
+    _validate_pattern_tokens(value, name)
+    final_segment = value.rsplit("/", 1)[-1]
+    if "%e" not in _validate_pattern_tokens(final_segment, name):
+        raise ConfigError(f"{name} must contain %e in its final path segment")
+    return value
+
+
+def _pattern_component(value: str) -> str:
+    return sanitize_filename(value.replace("\\", "_").replace("/", "_"))
+
+
+def _truncate_pattern_segment(value: str, max_bytes: int = 255) -> str:
+    truncated = value.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+    return truncated.strip(" .") or "unknown"
+
+
+def _truncate_pattern_prefix(value: str, max_bytes: int) -> str:
+    truncated = value.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
+    return truncated.rstrip(" .") or "unknown"
+
+
+def _expand_pattern_pieces(segment: str, author: str, title: str, extension: str) -> list[tuple[str, bool]]:
+    values = {"%a": (author, False), "%t": (title, False), "%e": (extension, True), "%%": ("%", False)}
+    return [values.get(match.group(), (match.group(), False)) for match in _PATTERN_PIECE.finditer(segment)]
+
+
+def _extension_tail(pieces: list[tuple[str, bool]], final_index: int) -> tuple[str, str]:
+    prefix = "".join(text for text, _ in pieces[:final_index])
+    tail = "".join(text for text, _ in pieces[final_index:])
+    if prefix.endswith("."):
+        return prefix[:-1], f".{tail}"
+    return prefix, tail
+
+
+def _truncate_pattern_pieces(pieces: list[tuple[str, bool]]) -> str:
+    expanded = "".join(text for text, _ in pieces)
+    if len(expanded.encode("utf-8")) <= 255:
+        return expanded
+    extension_indexes = [index for index, (_, is_extension) in enumerate(pieces) if is_extension]
+    if not extension_indexes:
+        return _truncate_pattern_segment(expanded)
+    prefix, tail = _extension_tail(pieces, extension_indexes[-1])
+    tail_bytes = len(tail.encode("utf-8"))
+    if tail_bytes > 255:
+        return _truncate_pattern_segment(expanded)
+    prefix = _truncate_pattern_prefix(prefix, 255 - tail_bytes)
+    combined = prefix + tail
+    if len(combined.encode("utf-8")) > 255:
+        return _truncate_pattern_segment(expanded)
+    return combined
+
+
+def expand_output_pattern(
+    pattern: str,
+    *,
+    author: str | None,
+    title: str | None,
+    extension: str,
+    backlog: bool,
+) -> Path:
+    """Expand a download path pattern into the search path or backlog filename path."""
+    author_value = _pattern_component(author or "Unknown Author")
+    title_value = _pattern_component(title or "")
+    template = pattern.rsplit("/", 1)[-1] if backlog else pattern
+    expanded_segments: list[str] = []
+    for segment in template.split("/"):
+        expanded = _truncate_pattern_pieces(_expand_pattern_pieces(segment, author_value, title_value, extension))
+        if not expanded and segment:
+            expanded = "unknown"
+        expanded_segments.append(expanded)
+    if backlog:
+        return Path(expanded_segments[0])
+    return Path("/".join(expanded_segments))
 
 
 def normalise_format(value: Any, name: str) -> str:
@@ -851,9 +962,15 @@ def _override_database(cfg: AppConfig, overrides: ConfigOverrides, project_root:
 
 
 def _override_search(cfg: AppConfig, overrides: ConfigOverrides, project_root: Path) -> SearchConfig:
-    if overrides.results_dir is None:
+    if overrides.results_dir is None and overrides.output_pattern is None:
         return cfg.search
-    return replace(cfg.search, results_dir=_resolve_path(overrides.results_dir, "results_dir", project_root))
+    results_dir = cfg.search.results_dir
+    if overrides.results_dir is not None:
+        results_dir = _resolve_path(overrides.results_dir, "results_dir", project_root)
+    output_pattern = cfg.search.output_pattern
+    if overrides.output_pattern is not None:
+        output_pattern = validate_output_pattern(overrides.output_pattern, "output_pattern")
+    return replace(cfg.search, results_dir=results_dir, output_pattern=output_pattern)
 
 
 def _apply_overrides(cfg: AppConfig, overrides: ConfigOverrides, project_root: Path) -> AppConfig:

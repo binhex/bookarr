@@ -96,7 +96,7 @@ def test_backlog_mode_downloads_missing_book_via_dcc_socket(tmp_path):
     )
     thread.join(timeout=1.0)
     assert summary.downloaded == 1 and not summary.had_failures
-    assert (library / "Author" / "Missing.epub").read_bytes() == payload
+    assert (library / "Author" / "Author - Missing.epub").read_bytes() == payload
     assert existing.read_bytes() == corrupt
     assert [text for _, _, text in irc.sent if "xdcc send" in text] == ["xdcc send #102"]
 

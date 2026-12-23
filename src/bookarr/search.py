@@ -216,19 +216,24 @@ def candidate_matches_query(candidate: Candidate, query: Query) -> bool:
     return normalize_text(candidate.title) == normalize_text(query.value)
 
 
+def _is_initials_like(token: str, folded: str) -> bool:
+    if not token.isascii():
+        return False
+    if not token.isalpha():
+        return False
+    if not 2 <= len(token) <= 3:
+        return False
+    if folded == "and":
+        return False
+    return token.isupper() or not any(vowel in folded for vowel in "aeiouy")
+
+
 def author_query_variant(value: str) -> str | None:
     """Return an author query with initials-like short ASCII tokens split, or None."""
     parts: list[str] = []
     changed = False
     for token in value.split():
-        folded = token.casefold()
-        if (
-            token.isascii()
-            and token.isalpha()
-            and 2 <= len(token) <= 3
-            and folded != "and"
-            and (token.isupper() or not any(vowel in folded for vowel in "aeiouy"))
-        ):
+        if _is_initials_like(token, token.casefold()):
             parts.extend(token)
             changed = True
         else:

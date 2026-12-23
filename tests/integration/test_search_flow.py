@@ -90,7 +90,7 @@ def test_search_mode_downloads_via_dcc_socket(tmp_path):
     )
     thread.join(timeout=1.0)
     assert summary.downloaded == 1 and not summary.had_failures
-    assert (cfg.search.output_dir / "Author - Title.epub").read_bytes() == payload
+    assert (cfg.search.output_dir / "Author" / "Author - Title.epub").read_bytes() == payload
     assert not list(cfg.search.output_dir.glob("*.part"))
 
 
@@ -174,5 +174,5 @@ def test_search_mode_downloads_archive_results_via_dcc_socket(tmp_path):
     book_thread.join(timeout=1.0)
     assert summary.candidates == 1 and summary.downloaded == 1 and not summary.had_failures
     assert ("undernet", "#Bookz", "!Bsk Author - Title.epub") in irc.sent
-    assert (cfg.search.output_dir / "Author - Title.epub").read_bytes() == book_payload
+    assert (cfg.search.output_dir / "Author" / "Author - Title.epub").read_bytes() == book_payload
     assert not list(cfg.search.output_dir.glob("*.part"))

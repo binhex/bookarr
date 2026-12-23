@@ -91,6 +91,10 @@ def test_author_query_variant_spaces_short_alphabetic_tokens():
     assert author_query_variant("") is None
 
 
+def test_author_query_variant_ignores_non_initials_and_non_ascii_tokens():
+    assert author_query_variant("A ABCD TL2 ÉL") is None
+
+
 def test_candidate_query_matching_and_groups():
     a = Candidate("undernet", "#Bookz", "bot1", 1, "Author - Title.epub", "Title", "Author")
     b = Candidate("irchighway", "#ebooks", "bot2", 1, "Author - Title.epub", "Title", "Author")

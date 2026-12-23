@@ -624,3 +624,61 @@ def test_results_dir_cli_option_validation_and_help(tmp_path):
     assert result.exit_code == 1 and "results_dir" in result.output
     result = runner.invoke(cli, base_opts(tmp_path) + ["--results-dir", "bad\npath", "search", "--title", "T"])
     assert result.exit_code == 1 and "results_dir" in result.output
+
+
+def test_output_pattern_cli_option_reaches_config_for_both_modes(tmp_path, monkeypatch, isolated_project_root):
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        captured["search"] = config.search.output_pattern
+        captured["search_output_dir"] = config.search.output_dir
+        return RunSummary()
+
+    def fake_run_backlog(config, library_paths, *, irc, repository):
+        captured["backlog"] = config.search.output_pattern
+        captured["backlog_output_dir"] = config.search.output_dir
+        return RunSummary()
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    monkeypatch.setattr("bookarr.cli.run_backlog", fake_run_backlog)
+    runner = CliRunner()
+    result = runner.invoke(cli, base_opts(tmp_path) + ["--output-pattern", "%a/%t by %a.%e", "search", "--title", "T"])
+    assert result.exit_code == 0 and captured["search"] == "%a/%t by %a.%e"
+    assert captured["search_output_dir"] == isolated_project_root / "downloads"
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    result = runner.invoke(
+        cli,
+        base_opts(tmp_path) + ["--output-pattern", "%t.%e", "backlog", "--library", str(lib)],
+    )
+    assert result.exit_code == 0 and captured["backlog"] == "%t.%e"
+    assert captured["backlog_output_dir"] == isolated_project_root / "downloads"
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["search"]["output_pattern"] == "%a/%a - %t.%e"
+
+
+def test_output_pattern_cli_with_search_output_dir_keeps_both(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        captured["pattern"] = config.search.output_pattern
+        captured["output_dir"] = config.search.output_dir
+        return RunSummary()
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    result = CliRunner().invoke(
+        cli,
+        base_opts(tmp_path)
+        + ["--output-pattern", "%a/%t.%e", "search", "--title", "T", "--output-dir", str(tmp_path / "out")],
+    )
+    assert result.exit_code == 0
+    assert captured["pattern"] == "%a/%t.%e"
+    assert captured["output_dir"] == (tmp_path / "out").resolve()
+
+
+def test_output_pattern_cli_option_validation_and_help(tmp_path):
+    runner = CliRunner()
+    assert "--output-pattern" in runner.invoke(cli, ["--help"]).output
+    for bad in ("", "%x/%e", "%a/%t"):
+        result = runner.invoke(cli, base_opts(tmp_path) + ["--output-pattern", bad, "search", "--title", "T"])
+        assert result.exit_code == 1 and "output_pattern" in result.output

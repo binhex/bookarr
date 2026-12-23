@@ -86,7 +86,7 @@ def test_run_search_downloads_candidate_and_summary(tmp_path):
         sleeper=ft.sleeper,
     )
     assert summary.queries == 1 and summary.downloaded == 1 and not summary.had_failures
-    assert (cfg.search.output_dir / "Author - Title.epub").exists()
+    assert (cfg.search.output_dir / "Author" / "Author - Title.epub").exists()
     assert irc.closed
     assert ("undernet", "#Bookz", "@search Title") in irc.sent
     assert ("undernet", "searchbot", "xdcc send #101") in irc.sent
@@ -138,7 +138,7 @@ def test_run_search_retries_author_query_with_spaced_initials(tmp_path):
     assert ("undernet", "#Bookz", "@search t l swan") in irc.sent
     assert summary.candidates == 2
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "T L Swan - Stanton Adore.epub").is_file()
+    assert (cfg.search.output_dir / "T L Swan" / "T L Swan - Stanton Adore.epub").is_file()
 
 
 def test_run_search_falls_back_when_retry_has_no_matching_candidate(tmp_path):
@@ -182,7 +182,7 @@ def test_run_search_falls_back_when_retry_has_no_matching_candidate(tmp_path):
     )
     assert summary.candidates == 2
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
+    assert (cfg.search.output_dir / "Vi Keeland" / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
 
 
 def test_run_search_falls_back_when_retry_is_empty(tmp_path):
@@ -224,7 +224,7 @@ def test_run_search_falls_back_when_retry_is_empty(tmp_path):
     )
     assert summary.candidates == 1
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
+    assert (cfg.search.output_dir / "Vi Keeland" / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
 
 
 def test_run_search_owned_retry_match_falls_back_to_first_attempt(tmp_path):
@@ -278,7 +278,7 @@ def test_run_search_owned_retry_match_falls_back_to_first_attempt(tmp_path):
     assert summary.candidates == 2
     assert summary.skipped_owned == 1
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
+    assert (cfg.search.output_dir / "Vi Keeland" / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
 
 
 def test_run_search_disallowed_format_retry_match_falls_back_to_first_attempt(tmp_path):
@@ -321,7 +321,7 @@ def test_run_search_disallowed_format_retry_match_falls_back_to_first_attempt(tm
         sleeper=ft.sleeper,
     )
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
+    assert (cfg.search.output_dir / "Vi Keeland" / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
 
 
 def test_run_search_retries_when_full_author_match_has_disallowed_format(tmp_path):
@@ -358,7 +358,7 @@ def test_run_search_retries_when_full_author_match_has_disallowed_format(tmp_pat
     )
     assert ("undernet", "#Bookz", "@search t l swan") in irc.sent
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "T L Swan - Stanton Adore.epub").is_file()
+    assert (cfg.search.output_dir / "T L Swan" / "T L Swan - Stanton Adore.epub").is_file()
 
 
 def test_run_search_full_author_list_matches_comma_coauthors_without_retry(tmp_path):
@@ -393,7 +393,7 @@ def test_run_search_full_author_list_matches_comma_coauthors_without_retry(tmp_p
     )
     assert [text for _, _, text in irc.sent if text.startswith("@search")] == ["@search TL Swan and Someone Long"]
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "TL Swan - A Book.epub").is_file()
+    assert (cfg.search.output_dir / "TL Swan" / "TL Swan - A Book.epub").is_file()
 
 
 def test_run_search_owned_full_match_on_first_attempt_still_retries(tmp_path):
@@ -438,7 +438,7 @@ def test_run_search_owned_full_match_on_first_attempt_still_retries(tmp_path):
     assert ("undernet", "#Bookz", "@search t l swan") in irc.sent
     assert summary.skipped_owned == 1
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "T L Swan - Dr Stanton.epub").is_file()
+    assert (cfg.search.output_dir / "T L Swan" / "T L Swan - Dr Stanton.epub").is_file()
 
 
 def test_run_search_never_retries_title_query_with_initials_token(tmp_path):
@@ -500,7 +500,7 @@ def test_run_search_retry_send_failure_does_not_count_when_falling_back(tmp_path
     )
     assert summary.downloaded == 1
     assert summary.failed_searches == 0
-    assert (cfg.search.output_dir / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
+    assert (cfg.search.output_dir / "Vi Keeland" / "Vi Keeland - All I Want For Christmas Is You.epub").is_file()
 
 
 def test_run_search_logs_disallowed_format_once_for_adopted_retry(tmp_path):
@@ -553,7 +553,7 @@ def test_run_search_logs_disallowed_format_once_for_adopted_retry(tmp_path):
     drops = [line for line in logged if "dropping candidate with non-allowed format" in line and "Other.mobi" in line]
     assert len(drops) == 1
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "T L Swan - Stanton Adore.epub").is_file()
+    assert (cfg.search.output_dir / "T L Swan" / "T L Swan - Stanton Adore.epub").is_file()
 
 
 def test_run_search_adopted_retry_candidate_grouped_with_effective_query(tmp_path):
@@ -591,7 +591,7 @@ def test_run_search_adopted_retry_candidate_grouped_with_effective_query(tmp_pat
         sleeper=ft.sleeper,
     )
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "J R Roberts - Target.epub").is_file()
+    assert (cfg.search.output_dir / "J R Roberts" / "J R Roberts - Target.epub").is_file()
 
 
 def test_run_search_author_query_with_and_keeps_coauthor_match(tmp_path):
@@ -630,7 +630,7 @@ def test_run_search_author_query_with_and_keeps_coauthor_match(tmp_path):
         "@search Terry Pratchett and Neil Gaiman"
     ]
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "Terry Pratchett - Good Omens.epub").is_file()
+    assert (cfg.search.output_dir / "Terry Pratchett" / "Terry Pratchett - Good Omens.epub").is_file()
 
 
 def test_run_search_does_not_retry_when_author_query_matches(tmp_path):
@@ -695,8 +695,9 @@ def test_run_search_does_not_retry_when_author_query_has_no_variant(tmp_path):
 
 def test_run_search_skips_owned_and_serial_falls_back(tmp_path):
     cfg = make_config(tmp_path)
-    cfg.search.output_dir.mkdir(parents=True, exist_ok=True)
-    (cfg.search.output_dir / "Author - Owned.epub").write_text("x", encoding="utf-8")
+    existing = cfg.search.output_dir / "Author" / "Author - Owned.epub"
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_text("x", encoding="utf-8")
     irc = FakeIrcGateway([("undernet", "#Bookz")])
 
     def on_send(network, target, text):
@@ -777,7 +778,7 @@ def test_run_backlog_writes_into_existing_author_folder(tmp_path):
         sleeper=ft.sleeper,
     )
     assert summary.queries == 1 and summary.downloaded == 1
-    assert (library / "Author" / "Meta Title.epub").read_bytes() == b"data"
+    assert (library / "Author" / "Meta Author - Meta Title.epub").read_bytes() == b"data"
     assert irc.available_channels() == [("undernet", "#Bookz")]
 
 
@@ -823,7 +824,7 @@ def test_run_backlog_retries_author_query_with_spaced_initials(tmp_path):
     )
     assert [text for _, _, text in irc.sent if text.startswith("@search")] == ["@search TL Swan", "@search T L Swan"]
     assert summary.downloaded == 1
-    assert (library / "TL Swan" / "Stanton Adore.epub").read_bytes() == b"data"
+    assert (library / "TL Swan" / "TL Swan - Stanton Adore.epub").read_bytes() == b"data"
 
 
 def test_run_search_reports_failed_channels_and_unavailable_networks(tmp_path):
@@ -918,7 +919,7 @@ def test_run_backlog_uses_new_author_folder_fallback(tmp_path):
         sleeper=ft.sleeper,
     )
     assert summary.queries == 1 and summary.downloaded == 1
-    assert (library / "New Author" / "Missing.epub").read_bytes() == b"data"
+    assert (library / "New Author" / "New Author - Missing.epub").read_bytes() == b"data"
 
 
 def test_run_search_rejects_replies_from_other_targets(tmp_path):
@@ -1058,7 +1059,7 @@ def test_run_backlog_downloads_same_pack_independently_per_library(tmp_path):
     )
     assert summary.queries == 2 and summary.downloaded == 2
     for lib in libraries:
-        assert (lib / "Author" / "Missing.epub").read_bytes() == b"data"
+        assert (lib / "Author" / "Author - Missing.epub").read_bytes() == b"data"
     assert [t for _, _, t in irc.sent if t == "xdcc send #101"] == ["xdcc send #101", "xdcc send #101"]
 
 
@@ -1111,7 +1112,8 @@ def test_run_backlog_skips_control_character_authors_and_counts_failure(tmp_path
 def test_run_search_does_not_count_existing_destination_as_downloaded(tmp_path):
     cfg = make_config(tmp_path)
     cfg.search.output_dir.mkdir(parents=True, exist_ok=True)
-    existing = cfg.search.output_dir / "Author - Title.epub"
+    existing = cfg.search.output_dir / "Author" / "Author - Title.epub"
+    existing.parent.mkdir(parents=True, exist_ok=True)
     existing.write_bytes(b"old")
     irc = FakeIrcGateway([("undernet", "#Bookz")])
 
@@ -1260,7 +1262,7 @@ def test_run_backlog_replaces_slashes_in_fallback_author_folder(tmp_path):
         sleeper=ft.sleeper,
     )
     assert summary.downloaded == 1
-    assert (library / "AC_DC" / "Missing.epub").read_bytes() == b"data"
+    assert (library / "AC_DC" / "AC_DC - Missing.epub").read_bytes() == b"data"
 
 
 def test_run_search_search_bot_ignores_other_channel_target(tmp_path):
@@ -1459,7 +1461,7 @@ def test_run_search_reads_live_search_bot_results_archive(tmp_path, monkeypatch)
     assert seen["allow_private_hosts"] is False
     assert summary.candidates == 1 and summary.downloaded == 1
     assert ("undernet", "#Bookz", "!Bsk J K Rowling - The Ickabog.epub") in irc.sent
-    assert (cfg.search.output_dir / "J K Rowling - The Ickabog.epub").is_file()
+    assert (cfg.search.output_dir / "J K Rowling" / "J K Rowling - The Ickabog.epub").is_file()
     assert any("search results archive" in line.lower() for line in logged)
     assert any("search bot private message" in line.lower() for line in logged)
     assert any("search command sent" in line.lower() for line in logged)
@@ -1825,7 +1827,8 @@ def test_run_search_accepts_plain_text_results_archive(tmp_path, monkeypatch):
 def test_run_search_collision_does_not_claim_discarded_metadata(tmp_path):
     cfg = make_config(tmp_path)
     cfg.search.output_dir.mkdir(parents=True, exist_ok=True)
-    existing = cfg.search.output_dir / "Author - Title.epub"
+    existing = cfg.search.output_dir / "Author" / "Author - Title.epub"
+    existing.parent.mkdir(parents=True, exist_ok=True)
     existing.write_bytes(b"old")
     irc = FakeIrcGateway([("undernet", "#Bookz")])
     search_count = {"n": 0}
@@ -2593,7 +2596,7 @@ def test_run_backlog_downloads_archive_trigger_into_author_folder(tmp_path, monk
     assert summary.queries == 1 and summary.candidates == 1 and summary.downloaded == 1
     assert summary.failed_searches == 0
     assert called == ["SearchBot_results_for_Author.txt"]
-    assert (library / "Author" / "Backlog Book.epub").read_bytes() == b"bookdata"
+    assert (library / "Author" / "Author - Backlog Book.epub").read_bytes() == b"bookdata"
     assert ("undernet", "#Bookz", "!Bsk Author - Backlog Book.epub") in irc.sent
 
 
@@ -3220,8 +3223,9 @@ def test_run_search_drops_non_allowed_formats_but_counts_all_candidates(tmp_path
 
 def test_run_search_owned_book_in_other_format_still_skips(tmp_path):
     cfg = make_config(tmp_path)
-    cfg.search.output_dir.mkdir(parents=True, exist_ok=True)
-    (cfg.search.output_dir / "Author - Owned.mobi").write_text("x", encoding="utf-8")
+    existing = cfg.search.output_dir / "Author" / "Author - Owned.mobi"
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_text("x", encoding="utf-8")
     irc = FakeIrcGateway([("undernet", "#Bookz")])
 
     def on_send(network, target, text):
@@ -3286,7 +3290,7 @@ def test_run_backlog_drops_non_allowed_formats(tmp_path):
     )
     assert summary.candidates == 3 and summary.downloaded == 1
     assert ("undernet", "searchbot", "xdcc send #101") not in irc.sent
-    assert (library / "Author" / "Meta Title.epub").read_bytes() == b"data"
+    assert (library / "Author" / "Meta Author - Meta Title.epub").read_bytes() == b"data"
 
 
 def test_run_search_rejects_dcc_offer_in_non_allowed_format(tmp_path):
@@ -3323,8 +3327,8 @@ def test_run_search_rejects_dcc_offer_in_non_allowed_format(tmp_path):
         sleeper=ft.sleeper,
     )
     assert summary.downloaded == 1 and summary.failed_packs == 1
-    assert (cfg.search.output_dir / "Author - Title.epub").exists()
-    assert not list(cfg.search.output_dir.glob("*.mobi"))
+    assert (cfg.search.output_dir / "Author" / "Author - Title.epub").exists()
+    assert not list(cfg.search.output_dir.glob("**/*.mobi"))
 
 
 def test_run_search_respects_format_order(tmp_path):
@@ -3405,13 +3409,14 @@ def test_run_backlog_respects_format_order_and_falls_back(tmp_path):
     requests = [text for _, _, text in irc.sent if text.startswith("xdcc send")]
     assert requests == ["xdcc send #101", "xdcc send #103"]
     assert summary.downloaded == 1 and summary.failed_packs == 1
-    assert (library / "Author" / "Meta Title.epub").read_bytes() == b"data"
+    assert (library / "Author" / "Meta Author - Meta Title.epub").read_bytes() == b"data"
 
 
 def test_run_search_counts_owned_candidate_dropped_for_format(tmp_path):
     cfg = make_config(tmp_path)
-    cfg.search.output_dir.mkdir(parents=True, exist_ok=True)
-    (cfg.search.output_dir / "Author - Owned.mobi").write_text("x", encoding="utf-8")
+    existing = cfg.search.output_dir / "Author" / "Author - Owned.mobi"
+    existing.parent.mkdir(parents=True, exist_ok=True)
+    existing.write_text("x", encoding="utf-8")
     irc = FakeIrcGateway([("undernet", "#Bookz")])
 
     def on_send(network, target, text):
@@ -3557,7 +3562,7 @@ def test_run_search_saves_raw_archive_and_parsed_listing(tmp_path, monkeypatch):
         sleeper=ft.sleeper,
     )
     assert summary.candidates == 1 and summary.downloaded == 1
-    assert (cfg.search.output_dir / "J K Rowling - The Ickabog.epub").is_file()
+    assert (cfg.search.output_dir / "J K Rowling" / "J K Rowling - The Ickabog.epub").is_file()
     raw = cfg.search.results_dir / "20261222T152504Z-undernet-#Bookz-SearchBot_results_for_the ickabog.txt"
     assert raw.read_bytes() == raw_text
     parsed = raw.with_suffix(".parsed.json")
@@ -4149,3 +4154,149 @@ def test_run_search_warns_and_continues_on_unencodable_offer_filename(tmp_path, 
     assert summary.candidates == 0
     assert any("cannot save search results archive" in line.lower() for line in logged)
     assert not cfg.search.results_dir.exists()
+
+
+def test_run_search_custom_output_pattern(tmp_path):
+    cfg = make_config(tmp_path, 'search:\n  output_pattern: "%a/%t by %a.%e"\n')
+    assert cfg.search.output_pattern == "%a/%t by %a.%e"
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 Author - Title.epub"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "Author" / "Title by Author.epub").read_bytes() == b"data"
+
+
+def test_run_backlog_custom_output_pattern_uses_final_segment(tmp_path):
+    cfg = make_config(tmp_path, 'search:\n  output_pattern: "%a/%t by %a.%e"\n')
+    library = tmp_path / "lib"
+    (library / "Author").mkdir(parents=True)
+    (library / "Author" / "Owned.epub").write_bytes(b"corrupt")
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Author":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 Author - Missing.epub"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    def read_meta(path):
+        return ("Author", "Owned") if path.name == "Owned.epub" else ("Author", "Missing")
+
+    summary = run_backlog(
+        cfg,
+        [library],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.downloaded == 1
+    assert (library / "Author" / "Missing by Author.epub").read_bytes() == b"data"
+
+
+def test_run_search_joins_multiple_creators_in_output_pattern(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search CoAuthored":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 Author One - CoAuthored.epub"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.epub"
+        p.write_bytes(_epub_bytes("CoAuthored", ("Author One", "Author Two")))
+        return p
+
+    summary = run_search(
+        cfg,
+        [Query("title", "CoAuthored")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "Author One, Author Two" / "Author One, Author Two - CoAuthored.epub").exists()
+
+
+def test_run_search_escaped_pattern_skips_existing_destination(tmp_path):
+    cfg = make_config(tmp_path, 'search:\n  output_pattern: "../outside/%a.%e"\n')
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    existing = outside / "Author.epub"
+    existing.write_bytes(b"old")
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search Title":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 Author - Title.epub"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"new")
+        return p
+
+    summary = run_search(
+        cfg,
+        [Query("title", "Title")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.downloaded == 0
+    assert existing.read_bytes() == b"old"

@@ -1,5 +1,6 @@
 """Unit tests for Bookarr runner destination naming and single-candidate downloads."""
 
+import errno
 import socket
 import sqlite3
 import threading
@@ -63,28 +64,61 @@ def make_env(tmp_path):
 
 def test_resolve_destination():
     out = Path("/out")
+    pattern = "%a/%a - %t.%e"
     assert (
-        resolve_destination(mode="search", author="Author", title="Title: 1", extension=".epub", output_dir=out)
-        == out / "Author - Title_ 1.epub"
+        resolve_destination(
+            mode="search",
+            author="Author",
+            title="Title: 1",
+            extension=".epub",
+            output_dir=out,
+            output_pattern=pattern,
+        )
+        == out / "Author" / "Author - Title_ 1.epub"
     )
     assert (
-        resolve_destination(mode="search", author=None, title="Title", extension="epub", output_dir=out)
-        == out / "Unknown Author - Title.epub"
+        resolve_destination(
+            mode="search",
+            author=None,
+            title="Title",
+            extension="epub",
+            output_dir=out,
+            output_pattern=pattern,
+        )
+        == out / "Unknown Author" / "Unknown Author - Title.epub"
     )
     assert resolve_destination(
-        mode="backlog", author=None, title="Title", extension=".epub", output_dir=out, author_dir=Path("/lib/Author")
-    ) == Path("/lib/Author/Title.epub")
+        mode="backlog",
+        author=None,
+        title="Title",
+        extension=".epub",
+        output_dir=out,
+        author_dir=Path("/lib/Author"),
+        output_pattern=pattern,
+    ) == Path("/lib/Author/Unknown Author - Title.epub")
 
 
 def test_resolve_destination_backlog_requires_author_dir():
     with pytest.raises(ValueError):
-        resolve_destination(mode="backlog", author="Author", title="Title", extension=".epub", output_dir=Path("/out"))
+        resolve_destination(
+            mode="backlog",
+            author="Author",
+            title="Title",
+            extension=".epub",
+            output_dir=Path("/out"),
+            output_pattern="%a/%a - %t.%e",
+        )
 
 
 def test_resolve_destination_lowercases_extension():
     assert resolve_destination(
-        mode="search", author="Author", title="Title", extension="EPUB", output_dir=Path("/out")
-    ) == Path("/out/Author - Title.epub")
+        mode="search",
+        author="Author",
+        title="Title",
+        extension="EPUB",
+        output_dir=Path("/out"),
+        output_pattern="%a/%a - %t.%e",
+    ) == Path("/out/Author/Author - Title.epub")
 
 
 def test_download_candidate_success_metadata_naming(tmp_path):
@@ -112,7 +146,7 @@ def test_download_candidate_success_metadata_naming(tmp_path):
         clock=ft.clock,
         sleeper=ft.sleeper,
     )
-    assert result == PackResult(True, tmp_path / "downloads" / "Meta Author - Meta Title.epub")
+    assert result == PackResult(True, tmp_path / "downloads" / "Meta Author" / "Meta Author - Meta Title.epub")
     assert result.destination_path is not None
     assert result.destination_path.read_bytes() == b"data"
     assert repo.is_completed(network="undernet", channel="#Bookz", bot="bot1", pack_number=101)
@@ -126,7 +160,8 @@ def test_download_candidate_existing_destination_is_not_overwritten(tmp_path):
     )
     dest_dir = tmp_path / "downloads"
     dest_dir.mkdir()
-    existing = dest_dir / "Meta Author - Meta Title.epub"
+    existing = dest_dir / "Meta Author" / "Meta Author - Meta Title.epub"
+    existing.parent.mkdir(parents=True)
     existing.write_bytes(b"original")
 
     def fake_download(offer, dest, idle):
@@ -490,7 +525,7 @@ def test_download_candidate_metadata_failure_and_extension_fallback(tmp_path):
         clock=ft.clock,
         sleeper=ft.sleeper,
     )
-    assert result == PackResult(True, tmp_path / "downloads" / "Author - Title.epub")
+    assert result == PackResult(True, tmp_path / "downloads" / "Author" / "Author - Title.epub")
 
 
 def test_download_candidate_ignores_unrelated_events_before_offer(tmp_path):
@@ -525,7 +560,7 @@ def test_download_candidate_ignores_unrelated_events_before_offer(tmp_path):
         clock=ft.clock,
         sleeper=ft.sleeper,
     )
-    assert result == PackResult(True, tmp_path / "downloads" / "Author - Title.epub")
+    assert result == PackResult(True, tmp_path / "downloads" / "Author" / "Author - Title.epub")
 
 
 def test_download_candidate_cleans_temp_when_placement_fails(tmp_path):
@@ -562,13 +597,28 @@ def test_download_candidate_cleans_temp_when_placement_fails(tmp_path):
 
 def test_resolve_destination_sanitizes_extension():
     out = Path("/out")
+    pattern = "%a/%a - %t.%e"
     assert (
-        resolve_destination(mode="search", author="Author", title="Title", extension=".epub*", output_dir=out)
-        == out / "Author - Title"
+        resolve_destination(
+            mode="search",
+            author="Author",
+            title="Title",
+            extension=".epub*",
+            output_dir=out,
+            output_pattern=pattern,
+        )
+        == out / "Author" / "Author - Title."
     )
     assert (
-        resolve_destination(mode="search", author="Author", title="Title", extension=".epub", output_dir=out)
-        == out / "Author - Title.epub"
+        resolve_destination(
+            mode="search",
+            author="Author",
+            title="Title",
+            extension=".epub",
+            output_dir=out,
+            output_pattern=pattern,
+        )
+        == out / "Author" / "Author - Title.epub"
     )
 
 
@@ -726,10 +776,24 @@ def test_download_candidate_accepts_case_variant_bot_sender(tmp_path):
 def test_resolve_destination_limits_filename_bytes():
     out = Path("/out")
     title = "é" * 200
-    dest = resolve_destination(mode="search", author="Author", title=title, extension=".epub", output_dir=out)
+    pattern = "%a/%a - %t.%e"
+    dest = resolve_destination(
+        mode="search",
+        author="Author",
+        title=title,
+        extension=".epub",
+        output_dir=out,
+        output_pattern=pattern,
+    )
     assert len(dest.name.encode("utf-8")) <= 255 and dest.name.endswith(".epub")
     backlog = resolve_destination(
-        mode="backlog", author=None, title=title, extension=".epub", output_dir=out, author_dir=Path("/lib")
+        mode="backlog",
+        author=None,
+        title=title,
+        extension=".epub",
+        output_dir=out,
+        author_dir=Path("/lib"),
+        output_pattern=pattern,
     )
     assert len(backlog.name.encode("utf-8")) <= 255 and backlog.name.endswith(".epub")
 
@@ -811,13 +875,482 @@ def test_download_candidate_retries_transfer_then_stops_on_no_dcc_offer(tmp_path
 
 def test_resolve_destination_replaces_slashes_in_display_names():
     out = Path("/out")
+    pattern = "%a/%a - %t.%e"
     assert (
-        resolve_destination(mode="search", author="AC/DC", title="Frost/Nixon", extension=".epub", output_dir=out)
-        == out / "AC_DC - Frost_Nixon.epub"
+        resolve_destination(
+            mode="search",
+            author="AC/DC",
+            title="Frost/Nixon",
+            extension=".epub",
+            output_dir=out,
+            output_pattern=pattern,
+        )
+        == out / "AC_DC" / "AC_DC - Frost_Nixon.epub"
     )
     assert resolve_destination(
-        mode="backlog", author=None, title="Frost/Nixon", extension=".epub", output_dir=out, author_dir=Path("/lib")
-    ) == Path("/lib/Frost_Nixon.epub")
+        mode="backlog",
+        author=None,
+        title="Frost/Nixon",
+        extension=".epub",
+        output_dir=out,
+        author_dir=Path("/lib"),
+        output_pattern=pattern,
+    ) == Path("/lib/Unknown Author - Frost_Nixon.epub")
+
+
+def test_resolve_destination_expands_pattern_tokens_and_literals():
+    out = Path("/out")
+    assert (
+        resolve_destination(
+            mode="search",
+            author="Author",
+            title="Title",
+            extension=".epub",
+            output_dir=out,
+            output_pattern="%a/%t by %a.%e",
+        )
+        == out / "Author" / "Title by Author.epub"
+    )
+    assert (
+        resolve_destination(
+            mode="search",
+            author="Author",
+            title="Title",
+            extension=".epub",
+            output_dir=out,
+            output_pattern="%a 100%%/%t.%e",
+        )
+        == out / "Author 100%" / "Title.epub"
+    )
+    assert (
+        resolve_destination(
+            mode="search",
+            author="Author",
+            title="Title",
+            extension=".epub",
+            output_dir=out,
+            output_pattern="%%a/%e",
+        )
+        == out / "%a" / "epub"
+    )
+    assert (
+        resolve_destination(
+            mode="search",
+            author="A, B",
+            title="T",
+            extension=".epub",
+            output_dir=out,
+            output_pattern="%a/%a - %t.%e",
+        )
+        == out / "A, B" / "A, B - T.epub"
+    )
+
+
+def test_resolve_destination_sanitises_token_values_as_single_components():
+    out = Path("/out")
+    assert (
+        resolve_destination(
+            mode="search",
+            author="../Evil",
+            title="Frost/Nixon",
+            extension=".epub",
+            output_dir=out,
+            output_pattern="%a/%a - %t.%e",
+        )
+        == out / "_Evil" / "_Evil - Frost_Nixon.epub"
+    )
+    assert (
+        resolve_destination(
+            mode="search",
+            author="Back\\Slash?",
+            title="Title",
+            extension=".epub",
+            output_dir=out,
+            output_pattern="%a/%a - %t.%e",
+        )
+        == out / "Back_Slash_" / "Back_Slash_ - Title.epub"
+    )
+    assert (
+        resolve_destination(
+            mode="search",
+            author=None,
+            title="",
+            extension=".epub",
+            output_dir=out,
+            output_pattern="%a/%a - %t.%e",
+        )
+        == out / "Unknown Author" / "Unknown Author - unknown.epub"
+    )
+
+
+def test_download_candidate_copies_across_devices_for_absolute_pattern(tmp_path, monkeypatch):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    destination = tmp_path / "other" / "Author - Title.epub"
+    cfg = replace(cfg, search=replace(cfg.search, output_pattern=str(tmp_path / "other" / "%a - %t.%e")))
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    temp_path = tmp_path / "downloads" / ".part.tmp"
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        temp_path.write_bytes(b"data")
+        temp_path.chmod(0o640)
+        return temp_path
+
+    original_replace = Path.replace
+
+    def fake_replace(self, target):
+        if self == temp_path and Path(target) == destination:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fake_replace)
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.destination_path == destination
+    assert destination.read_bytes() == b"data"
+    assert destination.stat().st_mode & 0o777 == 0o640
+    assert not temp_path.exists()
+
+
+def test_download_candidate_copies_across_devices_with_long_destination_name(tmp_path, monkeypatch):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    destination = tmp_path / "other" / ("A" * 250 + ".epub")
+    cfg = replace(cfg, search=replace(cfg.search, output_pattern=str(tmp_path / "other" / "%a.%e")))
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    temp_path = tmp_path / "downloads" / ".part.tmp"
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        temp_path.write_bytes(b"data")
+        return temp_path
+
+    original_replace = Path.replace
+
+    def fake_replace(self, target):
+        if self == temp_path and Path(target) == destination:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fake_replace)
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("A" * 300, "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.destination_path == destination
+    assert destination.read_bytes() == b"data"
+
+
+def test_download_candidate_cleans_staging_on_copy_oserror(tmp_path, monkeypatch):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    destination = tmp_path / "other" / "Author - Title.epub"
+    cfg = replace(cfg, search=replace(cfg.search, output_pattern=str(tmp_path / "other" / "%a - %t.%e")))
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    temp_path = tmp_path / "downloads" / ".part.tmp"
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        temp_path.write_bytes(b"data")
+        return temp_path
+
+    original_replace = Path.replace
+
+    def fake_replace(self, target):
+        if self == temp_path and Path(target) == destination:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fake_replace)
+    monkeypatch.setattr(
+        "bookarr.runner.shutil.copyfileobj", lambda source, target: (_ for _ in ()).throw(OSError("disk full"))
+    )
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert list((tmp_path / "other").iterdir()) == []
+    assert not temp_path.exists()
+
+
+def test_download_candidate_cleans_staging_on_copy_interrupt(tmp_path, monkeypatch):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    destination = tmp_path / "other" / "Author - Title.epub"
+    cfg = replace(cfg, search=replace(cfg.search, output_pattern=str(tmp_path / "other" / "%a - %t.%e")))
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    temp_path = tmp_path / "downloads" / ".part.tmp"
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        temp_path.write_bytes(b"data")
+        return temp_path
+
+    original_replace = Path.replace
+
+    def fake_replace(self, target):
+        if self == temp_path and Path(target) == destination:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return original_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", fake_replace)
+    monkeypatch.setattr(
+        "bookarr.runner.shutil.copyfileobj", lambda source, target: (_ for _ in ()).throw(KeyboardInterrupt())
+    )
+    with pytest.raises(KeyboardInterrupt):
+        download_candidate(
+            candidate(),
+            config=cfg,
+            irc=irc,
+            repository=repo,
+            pacer=pacer,
+            destination_dir=tmp_path / "downloads",
+            mode="search",
+            downloader=fake_download,
+            metadata_reader=lambda p: ("Author", "Title"),
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+    assert list((tmp_path / "other").iterdir()) == []
+    assert not temp_path.exists()
+
+
+def test_download_candidate_keeps_existing_destination_with_parent_segment(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(cfg, search=replace(cfg.search, output_pattern="%a/../%a.%e"))
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    existing = downloads / "Author.epub"
+    existing.write_bytes(b"old")
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"new")
+        return path
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.skipped
+    assert existing.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("pattern", ["%a/.%e", "%a/..%e"])
+def test_download_candidate_does_not_skip_directory_destination(tmp_path, pattern):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(cfg, search=replace(cfg.search, output_pattern=pattern))
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        (dest / "Author").mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"data")
+        return path
+
+    result = download_candidate(
+        candidate(filename="Author - Title", author="Author", title="Title"),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+
+
+def test_download_candidate_does_not_replace_directory_symlink_destination(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    downloads = tmp_path / "downloads"
+    author_dir = downloads / "Author"
+    author_dir.mkdir(parents=True)
+    target_dir = tmp_path / "target"
+    target_dir.mkdir()
+    destination = author_dir / "Author - Title.epub"
+    destination.symlink_to(target_dir, target_is_directory=True)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".part.tmp"
+        path.write_bytes(b"data")
+        return path
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert not result.success
+    assert destination.is_symlink() and destination.is_dir()
+
+
+def test_resolve_destination_absolute_and_parent_literal_pattern_text():
+    out = Path("/out")
+    assert resolve_destination(
+        mode="search",
+        author="Author",
+        title="Title",
+        extension=".epub",
+        output_dir=out,
+        output_pattern="/abs/%a/%t.%e",
+    ) == Path("/abs/Author/Title.epub")
+    assert resolve_destination(
+        mode="search",
+        author="Author",
+        title="Title",
+        extension=".epub",
+        output_dir=out,
+        output_pattern="../other/%a.%e",
+    ) == Path("/out/../other/Author.epub")
+
+
+def test_resolve_destination_backlog_uses_final_pattern_segment():
+    assert resolve_destination(
+        mode="backlog",
+        author="Author",
+        title="Title",
+        extension=".epub",
+        output_dir=Path("/out"),
+        author_dir=Path("/lib/Author"),
+        output_pattern="%a/%t by %a.%e",
+    ) == Path("/lib/Author/Title by Author.epub")
+
+
+def test_resolve_destination_truncates_directory_and_tail_segments():
+    out = Path("/out")
+    long_dir = resolve_destination(
+        mode="search",
+        author="A" * 50,
+        title="T",
+        extension=".epub",
+        output_dir=out,
+        output_pattern="%a" * 20 + "/%e",
+    )
+    assert len(long_dir.parent.name.encode("utf-8")) == 255
+    huge_tail = resolve_destination(
+        mode="search",
+        author="Author",
+        title="T",
+        extension=".epub",
+        output_dir=out,
+        output_pattern="%a/%e" + "z" * 300,
+    )
+    assert len(huge_tail.name.encode("utf-8")) == 255
+    shoulder_tail = resolve_destination(
+        mode="search",
+        author="Author",
+        title="T",
+        extension=".epub",
+        output_dir=out,
+        output_pattern="     %a.%e" + "x" * 245,
+    )
+    assert len(shoulder_tail.name.encode("utf-8")) <= 255
+    assert shoulder_tail.name.startswith("Author")
+
+
+def test_resolve_destination_replaces_empty_expanded_segment():
+    out = Path("/out")
+    assert (
+        resolve_destination(
+            mode="search", author="Author", title="Title", extension=".txt", output_dir=out, output_pattern="%e"
+        )
+        == out / "unknown"
+    )
+    assert (
+        resolve_destination(
+            mode="search", author="Author", title="Title", extension=".txt", output_dir=out, output_pattern="%e/%a.%e"
+        )
+        == out / "unknown" / "Author."
+    )
+    assert resolve_destination(
+        mode="backlog",
+        author="Author",
+        title="Title",
+        extension=".txt",
+        output_dir=out,
+        author_dir=Path("/lib"),
+        output_pattern="%e",
+    ) == Path("/lib/unknown")
+
+
+def test_resolve_destination_prefix_truncation_preserves_leading_literal_chars():
+    dest = resolve_destination(
+        mode="search",
+        author="Author",
+        title="é" * 200,
+        extension=".epub",
+        output_dir=Path("/out"),
+        output_pattern="  %a - %t.%e",
+    )
+    assert dest.name.startswith("  Author - ")
+    assert dest.name.endswith(".epub")
+    assert len(dest.name.encode("utf-8")) <= 255
 
 
 def test_download_candidate_uses_trigger_request_and_channel_target(tmp_path):
@@ -1038,7 +1571,7 @@ def test_download_candidate_accepts_extensionless_offer_with_dotted_title(tmp_pa
         sleeper=ft.sleeper,
     )
     assert result.success
-    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+    assert result.destination_path == tmp_path / "downloads" / "Author" / "Author - Title.epub"
 
 
 @pytest.mark.parametrize("offer_name", ["raw.7z", "raw.123", "raw.notanextension", "raw.e-pub"])
@@ -1091,7 +1624,7 @@ def test_download_candidate_accepts_dotted_stem_extensionless_offer(tmp_path):
         sleeper=ft.sleeper,
     )
     assert result.success
-    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+    assert result.destination_path == tmp_path / "downloads" / "Author" / "Author - Title.epub"
 
 
 @pytest.mark.parametrize(
@@ -1206,7 +1739,7 @@ def test_download_candidate_accepts_allowed_or_extensionless_annotated_offer(tmp
         sleeper=ft.sleeper,
     )
     assert result.success
-    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+    assert result.destination_path == tmp_path / "downloads" / "Author" / "Author - Title.epub"
 
 
 @pytest.mark.parametrize("offer_name", ["Title.MOBI", "Title (mobi)"])
@@ -1283,7 +1816,7 @@ def test_download_candidate_prefers_allowed_suffix_over_disallowed_annotation(tm
         sleeper=ft.sleeper,
     )
     assert result.success
-    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+    assert result.destination_path == tmp_path / "downloads" / "Author" / "Author - Title.epub"
 
 
 def test_download_candidate_keeps_annotated_allowed_offer_extension(tmp_path):
@@ -1313,7 +1846,7 @@ def test_download_candidate_keeps_annotated_allowed_offer_extension(tmp_path):
         sleeper=ft.sleeper,
     )
     assert result.success
-    assert result.destination_path == tmp_path / "downloads" / "Author - Title.mobi"
+    assert result.destination_path == tmp_path / "downloads" / "Author" / "Author - Title.mobi"
 
 
 @pytest.mark.parametrize("offer_name", ["'Title.epub'", "Title.epub-"])
@@ -1343,7 +1876,7 @@ def test_download_candidate_accepts_quoted_or_hyphenated_allowed_offer(tmp_path,
         sleeper=ft.sleeper,
     )
     assert result.success
-    assert result.destination_path == tmp_path / "downloads" / "Author - Title.epub"
+    assert result.destination_path == tmp_path / "downloads" / "Author" / "Author - Title.epub"
 
 
 def test_download_candidate_rejects_quoted_disallowed_offer(tmp_path):
@@ -1419,7 +1952,7 @@ def test_download_candidate_keeps_annotation_only_allowed_offer_extension(tmp_pa
         sleeper=ft.sleeper,
     )
     assert result.success
-    assert result.destination_path == tmp_path / "downloads" / "Author - Title.mobi"
+    assert result.destination_path == tmp_path / "downloads" / "Author" / "Author - Title.mobi"
 
 
 def test_download_candidate_offer_format_error_preserves_completed_record(tmp_path):

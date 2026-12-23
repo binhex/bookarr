@@ -48,8 +48,9 @@ YAML or the CLI beyond the download base directory (`search.output_dir` / `searc
   leading `/`), and no validation of the pattern against the filesystem at startup.
 - No scan of the Download directory to detect copies stored under other names or paths.
 - No change to extension filtering (`download.formats`), candidate parsing, query matching,
-  candidate ordering, library scanning, owned-book matching, the database schema, summary
-  counters, or search results storage (`searches/`).
+  candidate ordering, owned-book matching rules, the database schema, summary counters, or search
+  results storage (`searches/`).
+- No change to library scanning beyond filename fallback recognition for the nested default layout.
 - No per-mode pattern setting and no option on the `search`/`backlog` subcommands beyond the
   existing `search --output-dir`.
 
@@ -139,6 +140,14 @@ expanded filename = J. K. Rowling - The Ickabog.epub
   `<Title>.<ext>`; this is an intended consequence of applying the filename portion to both modes.
 - Backlog mode does not use `search.output_dir`.
 
+### Library filename fallback
+
+When a library scan falls back to filename parsing because embedded metadata is missing or
+partial, a nested file whose parsed filename author matches its folder author (fully or via a
+shared co-author) yields that folder author and the parsed filename title, including nested
+`Author - Title.ext` and `Title by Author.ext` filenames. Other legacy folder/title layouts whose
+filename author does not match the folder author keep the existing folder-title rules.
+
 ### Segment length
 
 After expansion, each `/`-separated path segment is checked in UTF-8 bytes:
@@ -150,15 +159,17 @@ After expansion, each `/`-separated path segment is checked in UTF-8 bytes:
   remaining byte budget, trimming trailing spaces and dots; an empty prefix becomes `unknown`.
 - A segment longer than 255 bytes without `%e` is truncated UTF-8-safely to 255 bytes and trimmed
   like the existing filename helper (`unknown` if the result is blank).
-- If the preserved extension tail itself exceeds 255 bytes, the segment falls back to plain
-  UTF-8-safe truncation.
+- If the preserved extension tail itself exceeds 255 bytes, or the truncated prefix (including an
+  `unknown` fallback) combined with the tail still exceeds 255 bytes, the segment falls back to
+  plain UTF-8-safe truncation.
 
 ### Existing files and failures
 
-- After a successful transfer the destination is computed and, if that exact path already exists,
-  the existing file is kept, the newly downloaded temporary file is discarded, and the result is
-  marked skipped at INFO, exactly as today. A changed pattern may therefore download a book once
-  again under its new path.
+- After a successful transfer the destination is computed and, if that exact path is an existing
+  regular file, the existing file is kept, the newly downloaded temporary file is discarded, and
+  the result is marked skipped at INFO, exactly as today. A changed pattern may therefore download
+  a book once again under its new path. A destination that resolves to a directory is not treated
+  as an existing book and fails placement instead.
 - Placement errors (for example a parent path component that is an existing regular file, or a
   permission failure while creating folders) follow the existing download failure handling and
   retry rules unchanged.
@@ -265,9 +276,15 @@ bookarr --output-pattern "%a/%t.%e" backlog --library "/books/scifi"
     `author_dir / expanded_filename`.
 - `_place_download` gains `output_pattern: str` and passes it through to `resolve_destination`;
   `_attempt_pack` supplies `config.search.output_pattern`. No other caller computes destinations.
-- `_fetch_download` continues to download into the temporary location and `_place_download`
-  continues `temp.replace(destination)`, so a failed transfer leaves no partial file in a created
-  download directory.
+- `_place_download` creates `destination.parent` (`parents=True, exist_ok=True`) before checking
+  `destination.is_file()`; only existing regular files are kept as skipped.
+- `_fetch_download` continues to download into the temporary location, and `_place_download`
+  moves the temporary file into place through a new `_move_into_place(temp, destination)` helper:
+  it tries `temp.replace(destination)` and, on `OSError` with `errno.EXDEV` (absolute/escaping
+  patterns that land on another filesystem), copies the bytes into a `.bookarr-*.part` staging file
+  in `destination.parent`, copies the temp file mode, replaces the destination, and cleans the
+  staging file on any failure before re-raising. Other errors propagate unchanged, so a failed
+  transfer leaves no partial file in a created download directory.
 
 ### Error handling
 

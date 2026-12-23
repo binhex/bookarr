@@ -174,6 +174,11 @@ class BookarrGroup(click.Group):
     help="Directory for saved search results files (overrides search.results_dir; default searches).",
 )
 @click.option(
+    "--output-pattern",
+    default=None,
+    help="Download path pattern for saved books (overrides search.output_pattern; default %a/%a - %t.%e).",
+)
+@click.option(
     "--format",
     "formats",
     default=None,
@@ -194,6 +199,7 @@ def cli(
     channels: str | None,
     nick: str | None,
     results_dir: str | None,
+    output_pattern: str | None,
     formats: str | None,
 ) -> None:
     """Search and download e-books over IRC (XDCC) and maintain e-book libraries."""
@@ -209,6 +215,7 @@ def cli(
         channels=channels,
         nick=nick,
         results_dir=results_dir,
+        output_pattern=output_pattern,
         formats=formats,
     )
     root = get_project_root()

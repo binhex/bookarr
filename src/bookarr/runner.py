@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import lzma
 import re
+import shutil
 import tempfile
 import time
 import zipfile
@@ -18,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from bookarr.config import expand_output_pattern
 from bookarr.db import PackSpec
 from bookarr.events import IrcMessage
 from bookarr.library import OwnedBook, is_owned, read_metadata, read_metadata_creators, scan_library
@@ -159,21 +162,25 @@ def resolve_destination(
     title: str,
     extension: str,
     output_dir: Path,
+    output_pattern: str,
     author_dir: Path | None = None,
 ) -> Path:
     """Return the destination path for a downloaded book."""
     ext = (extension if extension.startswith(".") else f".{extension}").lower()
     if ext not in SUPPORTED_EXTENSIONS:
         ext = ""
-    budget = 255 - len(ext.encode("utf-8"))
+    expanded = expand_output_pattern(
+        output_pattern,
+        author=author,
+        title=title,
+        extension=ext[1:],
+        backlog=mode == "backlog",
+    )
     if mode == "search":
-        author_text = _display_component(author or "Unknown Author")
-        title_text = _display_component(title)
-        stem = sanitize_filename(f"{author_text} - {title_text}", max_bytes=budget)
-        return output_dir / (stem + ext)
+        return output_dir / expanded
     if author_dir is None:
         raise ValueError("author_dir is required in backlog mode")
-    return author_dir / (sanitize_filename(_display_component(title), max_bytes=budget) + ext)
+    return author_dir / expanded
 
 
 def _wait_for_offer(
@@ -232,6 +239,32 @@ def _keep_existing_destination(
     return destination, True, resolved_author, resolved_title, resolved_authors
 
 
+def _move_into_place(temp: Path, destination: Path) -> None:
+    try:
+        temp.replace(destination)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    staging: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=destination.parent,
+            prefix=".bookarr-",
+            suffix=".part",
+            delete=False,
+        ) as target:
+            staging = Path(target.name)
+            with temp.open("rb") as source:
+                shutil.copyfileobj(source, target)
+        shutil.copymode(temp, staging)
+        staging.replace(destination)
+    except BaseException:
+        if staging is not None:
+            staging.unlink(missing_ok=True)
+        raise
+
+
 def _place_download(
     candidate: Candidate,
     offer: DccOffer,
@@ -240,6 +273,7 @@ def _place_download(
     destination_dir: Path,
     mode: Literal["search", "backlog"],
     author_dir: Path | None,
+    output_pattern: str,
 ) -> tuple[Path, bool, str | None, str, tuple[str, ...]]:
     metadata_authors, meta_author, meta_title = _placement_metadata(metadata_reader, temp)
     author = meta_author or candidate.author
@@ -252,12 +286,15 @@ def _place_download(
         title=title,
         extension=extension,
         output_dir=destination_dir,
+        output_pattern=output_pattern,
         author_dir=author_dir,
     )
-    if destination.exists():
-        return _keep_existing_destination(candidate, destination, temp, metadata_reader)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temp.replace(destination)
+    if destination.is_file():
+        return _keep_existing_destination(candidate, destination, temp, metadata_reader)
+    if destination.is_dir():
+        raise IsADirectoryError(errno.EISDIR, "destination is a directory", destination)
+    _move_into_place(temp, destination)
     return destination, False, author, title, authors
 
 
@@ -379,7 +416,14 @@ def _attempt_pack(
     temp = _fetch_download(candidate, offer, config, destination_dir, downloader)
     try:
         destination, kept_existing, resolved_author, resolved_title, resolved_authors = _place_download(
-            candidate, offer, temp, metadata_reader, destination_dir, mode, author_dir
+            candidate,
+            offer,
+            temp,
+            metadata_reader,
+            destination_dir,
+            mode,
+            author_dir,
+            output_pattern=config.search.output_pattern,
         )
         repository.mark_completed(
             record.id,
@@ -1027,6 +1071,53 @@ def _eligible_query_candidates(
     ]
 
 
+def _record_collected_candidates(
+    candidates: list[Candidate],
+    owned_books: Sequence[OwnedBook],
+    summary: RunSummary,
+) -> None:
+    summary.candidates += len(candidates)
+    summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
+
+
+def _has_full_author_match(
+    candidates: list[Candidate],
+    allowed_formats: set[str],
+    owned_books: Sequence[OwnedBook],
+    query: Query,
+) -> bool:
+    eligible = _eligible_query_candidates(candidates, allowed_formats, owned_books)
+    return any(
+        candidate.author is not None and author_matches_full(candidate.author, query.value) for candidate in eligible
+    )
+
+
+def _collect_retry_author_candidates(
+    config: AppConfig,
+    query: Query,
+    irc: IrcGateway,
+    pacer: RequestPacer,
+    states: dict[tuple[str, str], ChannelSearchState],
+    clock: Callable[[], float],
+    summary: RunSummary,
+    owned_books: Sequence[OwnedBook],
+) -> tuple[list[Candidate], Query] | None:
+    variant = author_query_variant(query.value)
+    if variant is None:
+        return None
+    retry_query = Query("author", variant)
+    logger.info("retrying author search with spaced initials: query={!r} retry={!r}", query.value, variant)
+    failures_before_retry = summary.failed_searches
+    retry_candidates = _collect_candidates(config, retry_query, irc, pacer, states, clock, summary)
+    _record_collected_candidates(retry_candidates, owned_books, summary)
+    allowed_formats = {fmt.lower() for fmt in config.download.formats}
+    retry_eligible = _eligible_query_candidates(retry_candidates, allowed_formats, owned_books)
+    if any(candidate_matches_query(candidate, retry_query) for candidate in retry_eligible):
+        return retry_candidates, retry_query
+    summary.failed_searches = failures_before_retry
+    return None
+
+
 def _collect_query_candidates(
     config: AppConfig,
     query: Query,
@@ -1042,31 +1133,16 @@ def _collect_query_candidates(
     Returns the candidate list and the query used to collect it for grouping.
     """
     candidates = _collect_candidates(config, query, irc, pacer, states, clock, summary)
-    summary.candidates += len(candidates)
-    summary.skipped_owned += sum(1 for c in candidates if is_owned(c.title, c.author, owned_books))
+    _record_collected_candidates(candidates, owned_books, summary)
     if query.kind != "author":
         return candidates, query
     allowed_formats = {fmt.lower() for fmt in config.download.formats}
-    eligible = _eligible_query_candidates(candidates, allowed_formats, owned_books)
-    has_full_author_match = any(
-        candidate.author is not None and author_matches_full(candidate.author, query.value) for candidate in eligible
-    )
-    if has_full_author_match:
+    if _has_full_author_match(candidates, allowed_formats, owned_books, query):
         return candidates, query
-    variant = author_query_variant(query.value)
-    if variant is None:
+    retry = _collect_retry_author_candidates(config, query, irc, pacer, states, clock, summary, owned_books)
+    if retry is None:
         return candidates, query
-    retry_query = Query("author", variant)
-    logger.info("retrying author search with spaced initials: query={!r} retry={!r}", query.value, variant)
-    failures_before_retry = summary.failed_searches
-    retry_candidates = _collect_candidates(config, retry_query, irc, pacer, states, clock, summary)
-    summary.candidates += len(retry_candidates)
-    summary.skipped_owned += sum(1 for c in retry_candidates if is_owned(c.title, c.author, owned_books))
-    retry_eligible = _eligible_query_candidates(retry_candidates, allowed_formats, owned_books)
-    if any(candidate_matches_query(candidate, retry_query) for candidate in retry_eligible):
-        return retry_candidates, retry_query
-    summary.failed_searches = failures_before_retry
-    return candidates, query
+    return retry
 
 
 def _record_group_success(

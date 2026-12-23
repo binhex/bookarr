@@ -3,7 +3,8 @@
 Date: 2026-12-19
 Status: Draft for user review
 Amended by: [Good User Prioritisation Design](2026-12-21-good-user-prioritisation-design.md),
-[Download Format Filter Design](2026-12-21-download-format-filter-design.md)
+[Download Format Filter Design](2026-12-21-download-format-filter-design.md),
+[Download Path Pattern Design](2026-12-23-download-path-pattern-design.md)
 
 ## Overview
 
@@ -50,7 +51,7 @@ to Bookarr.
 | Ownership decided by normalized exact title (and author) match | Fuzzy threshold, exact raw string, no ownership check | [Glossary](../glossary.md) `Normalized match`, `Owned book`, `Missing book` |
 | Scheduling with built-in APScheduler daemon; one-shot by default, `--schedule` starts daemon | External cron only, always daemon | [ADR 0002](../decisions/0002-scheduling.md) |
 | Persist pack history and pending queue in SQLite via SQLAlchemy | History only, result cache, no database | [ADR 0003](../decisions/0003-pack-history-db.md) |
-| Output layout mirrors existing libraries; search output is flat in `downloads/` | Author/Title everywhere, bot filename, flat only | This spec |
+| Output layout mirrors existing libraries; search downloads use `search.output_pattern` (default nested `downloads/<Author>/<Author> - <Title>.<ext>`) and backlog uses its final segment | Author/Title everywhere, bot filename, flat only | [Download path pattern spec](2026-12-23-download-path-pattern-design.md), [ADR 0008](../decisions/0008-download-path-pattern.md) |
 | Separate search/download waits (default 10s each) through one global serial request queue | One shared wait, per-channel waits, per-bot waits | This spec |
 | Config default `configs/bookarr.yaml`; precedence CLI > YAML > built-in defaults | XDG path, auto-discovery, env-only | This spec |
 | No NickServ support; configured nick only | Env password, plaintext YAML password, keyring | This spec |
@@ -61,7 +62,7 @@ to Bookarr.
 | Title query matches exact normalized title, one download per title; author query downloads all books by author | Substring matches, all packs, fuzzy best match | This spec |
 | On kick/ban: back off, rejoin, abandon channel after configurable retries (default 3) | Stop on first kick, immediate rejoin, abort whole run | This spec |
 | Result replies parsed with per-channel pattern plus built-in default; unparseable lines logged and ignored | Fixed parser only, loose heuristic only, CLI pattern only | This spec |
-| Filename fallback recognises `Author/Title.ext` and flat `Author - Title.ext` | Folder only, flat only, configurable layout pattern | This spec |
+| Filename fallback recognises `Author/Title.ext`, flat `Author - Title.ext`, and nested `Author/Author - Title.ext` | Folder only, flat only, no configurable layout pattern | [Download path pattern spec](2026-12-23-download-path-pattern-design.md); this spec |
 | Each library path is evaluated independently for ownership | Global union, download once then copy | This spec |
 | Search mode default destination is project-root `downloads/` | `~/Downloads/Bookarr`, CWD `./downloads`, require explicit dir | This spec |
 | Metadata read with third-party parsers: `ebookmeta`, `mobi`, `pypdf` (confirmed by user) | Stdlib EPUB/MOBI + `pypdf`, stdlib only | This spec |
@@ -112,6 +113,7 @@ irc:
       result_pattern: ""
 search:
   output_dir: downloads
+  output_pattern: "%a/%a - %t.%e"
   results_dir: searches
   prioritize_good_users: true
 download:
@@ -153,6 +155,10 @@ Global options apply before the subcommand: `bookarr [GLOBAL OPTIONS] <mode> [MO
   default `epub` only
 - `--results-dir PATH` — directory for saved search results archives and their parsed JSON
   listings, replacing `search.results_dir` (default `searches` under the project root)
+- `--output-pattern PATTERN` — download path pattern replacing `search.output_pattern` for both
+  modes; tokens `%a` (author), `%t` (title), `%e` (extension without leading dot) and `%%`
+  (literal `%`), default `%a/%a - %t.%e`; search mode expands it below `search.output_dir`, while
+  backlog mode applies only its final `/`-separated segment inside the library author folder
 - `--search-wait SECONDS`, `--download-wait SECONDS`
 - `--pack-retries N`, `--join-retries N`
 - `--servers SPEC`, `--channels SPEC` — comma-separated overrides:
@@ -218,7 +224,9 @@ can be unit-tested with fakes.
   punctuation and replace it with a space; collapse whitespace; trim. Articles are kept.
 - A library book's title/author come from embedded metadata when both exist; otherwise from
   filename parsing: folder layout `Author/Title.ext` gives author and title, with a trailing
-  `- <author>` segment that repeats the folder author dropped from the title; flat filename
+  `- <author>` segment that repeats the folder author dropped from the title; the nested download
+  layout `Author/Author - Title.ext` uses the parsed filename title when the parsed filename author
+  matches the folder author, and otherwise falls back to the folder layout rules; flat filename
   fallback shares filename parsing with search results: underscores become spaces, trailing
   format annotations such as `(epub)`, `(UK)` or `[retail]` are stripped from the whole stem and
   from parsed titles/authors, leading `[Tag]` prefixes and pipe-separated hex hash prefixes are
@@ -263,8 +271,9 @@ can be unit-tested with fakes.
   matching owned books there are skipped so repeat runs do not redownload. A pack already recorded
   as `completed` in the database is skipped only when its recorded filename matches the candidate
   and its destination still exists under the current target root.
-- Search downloads are saved flat into the output dir as `<Author> - <Title>.<ext>` (author/title
-  from embedded metadata after download, falling back to the candidate's parsed values).
+- Search downloads are saved below the output dir using the expanded `search.output_pattern`
+  (default `%a/%a - %t.%e`, producing `<Author>/<Author> - <Title>.<ext>`; author/title from
+  embedded metadata after download, falling back to the candidate's parsed values).
 
 ### Backlog mode
 
@@ -273,8 +282,9 @@ can be unit-tested with fakes.
 - For every detected author, the search flow queries all configured channels and builds missing
   candidates for that author. Downloads go into the existing author folder in that library when
   one was detected, otherwise `<library>/<Author display name>/`.
-- Files are saved as `<Title>.<ext>` inside that author folder; `<Title>` is from embedded metadata
-  after download, falling back to the candidate title.
+- Files are named using the final `/`-separated segment of `search.output_pattern` inside that
+  author folder (default `%a - %t.%e`, producing `<Author> - <Title>.<ext>`); author/title are from
+  embedded metadata after download, falling back to the candidate values.
 
 ### Search bot interaction
 
@@ -418,7 +428,8 @@ can be unit-tested with fakes.
 11. APScheduler daemon fires at the next scheduled cron time only (no immediate startup pass).
 12. Exit codes: 0 success, 1 config/startup error, 2 completed with failed channel/pack operations.
 13. Backlog creates `<Author display name>/` under the library when no existing author folder was
-    detected; search output uses flat `Author - Title.ext` in the output dir.
+    detected; backlog files use the final segment of `search.output_pattern` and search outputs use
+    the full pattern below the output dir (default `<Author>/<Author> - <Title>.<ext>`).
 14. `retry.pack_retries` counts retries after the initial attempt (initial + 3 retries by default);
     `retry.join_retries` counts backed-off rejoin attempts after the first kick (3 rejoins by
     default before the channel is abandoned).

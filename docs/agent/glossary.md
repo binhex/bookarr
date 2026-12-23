@@ -124,9 +124,9 @@ _Avoid_: output folder, download root, destination dir
 The template that builds the path of a downloaded e-book below the Download directory. Configured as
 `search.output_pattern` (default `%a/%a - %t.%e`) and overridden by the global `--output-pattern`
 option. Its tokens are `%a` (author), `%t` (title) and `%e` (lowercase extension without the leading
-dot), plus `%%` for a literal percent sign; only those are recognised and `%e` is required. In search
-mode the whole pattern resolves below the Download directory; in backlog mode only its final
-`/`-separated segment applies inside the library's author folder. Author and title values are
-sanitised as single path components, while the pattern's literal text is used as written (including
-`..` segments and a leading `/`).
+dot), plus `%%` for a literal percent sign; only those are recognised and `%e` is required in the
+final `/`-separated segment. In search mode the whole pattern resolves below the Download directory;
+in backlog mode only its final `/`-separated segment applies inside the library's author folder.
+Author and title values are sanitised as single path components, while the pattern's literal text
+is used as written (including `..` segments and a leading `/`).
 _Avoid_: output format, filename format, naming template
