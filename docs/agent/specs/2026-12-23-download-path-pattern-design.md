@@ -205,8 +205,9 @@ search:
 - `search` keeps rejecting unknown keys, so `output_pattern` is added to the allowed key set.
 - Generated config files written by `ensure_default_config` include `output_pattern: "%a/%a - %t.%e"`
   after `output_dir`, because `_DEFAULTS["search"]` carries the key. Existing config files are
-  never rewritten; the deep-merge supplies the default when the key is absent
-  ([ADR 0005](../decisions/0005-config-auto-generation.md)).
+  back-filled with missing defaults on any valid run where defaults are missing, including
+  `output_pattern`, with the original copied to `<file>.bak` when no backup exists yet
+  ([ADR 0009](../decisions/0009-config-backfill-missing-defaults.md)).
 
 CLI, a global option placed before the subcommand:
 

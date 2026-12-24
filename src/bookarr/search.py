@@ -302,6 +302,8 @@ def build_candidate_groups(
 
 
 def _is_valid_bot(value: str) -> bool:
+    if not value.strip():
+        return False
     try:
         validate_nick(value, "bot")
     except ConfigError:
@@ -517,28 +519,38 @@ class ChannelSearchState:
             return self._channel.search_bot
         return _DEFAULT_SEARCH_BOTS.get((self._channel.network.casefold(), self._channel.name.casefold()))
 
+    @property
+    def pinned_search_bot(self) -> str | None:
+        """Return the configured or default pinned private search bot for this channel."""
+        return self._pinned_search_bot()
+
     def observe_private_sender(self, sender: str, text: str, query: str) -> None:
-        """Record the pinned default channel bot after its current-query private notice."""
+        """Record the private search bot after its current-query notice."""
         if self._channel.search_bot or not _is_valid_bot(sender):
             return
+        folded = sender.casefold()
         pinned = self._pinned_search_bot()
-        if pinned is None or sender.casefold() != pinned.casefold():
+        if pinned is not None:
+            if folded != pinned.casefold():
+                return
+        elif self._private_search_bots and folded not in self._private_search_bots:
             return
         normalized = _normalized_notice_text(text)
         if not _notice_mentions_query(normalized, query):
             return
         if not _notice_has_bot_marker(normalized):
             return
-        self._private_search_bots.add(sender.casefold())
+        self._private_search_bots.add(folded)
 
     def trusts_private_sender(self, sender: str) -> bool:
-        """Return whether sender is the configured search bot or a pinned default bot observed this query."""
-        pinned = self._pinned_search_bot()
-        if pinned is None or sender.casefold() != pinned.casefold():
-            return False
+        """Return whether sender is the configured search bot or an observed private search bot this query."""
+        folded = sender.casefold()
         if self._channel.search_bot:
-            return True
-        return sender.casefold() in self._private_search_bots
+            return folded == self._channel.search_bot.casefold()
+        if folded not in self._private_search_bots:
+            return False
+        pinned = self._pinned_search_bot()
+        return pinned is None or folded == pinned.casefold()
 
     def parse(self, message: IrcMessage) -> Candidate | None:
         """Parse an IRC message into a candidate, applying configured bot restrictions."""

@@ -842,43 +842,6 @@ def _event_matches_channel(channel_cfg: ChannelConfig, event: IrcMessage) -> boo
     return event.target.casefold() == channel_cfg.name.casefold()
 
 
-def _log_ambiguous_network_event(
-    channel_cfg: ChannelConfig,
-    config: AppConfig,
-    event: IrcMessage,
-    state: ChannelSearchState,
-) -> None:
-    ambiguous_offer = parse_dcc_send(event.text)
-    if ambiguous_offer is not None and ambiguous_offer.filename.casefold().endswith((".zip", ".txt")):
-        network_has_search_bot = any(
-            channel.network == channel_cfg.network and channel.search_bot for channel in config.irc.channels
-        )
-        if not state.claim_archive_warning(event.sender, ambiguous_offer):
-            logger.debug(
-                "ignoring repeated search results archive from {!r} on {}: multiple configured channels on network",
-                event.sender,
-                channel_cfg.name,
-            )
-        elif network_has_search_bot:
-            logger.debug(
-                "ignoring search results archive from {!r} on {}: multiple configured channels on network",
-                event.sender,
-                channel_cfg.name,
-            )
-        else:
-            logger.warning(
-                "ignoring search results archive from {!r} on {}: multiple configured channels on network; set search_bot",
-                event.sender,
-                channel_cfg.name,
-            )
-    else:
-        logger.debug(
-            "ignoring private message from {!r} on {}: multiple configured channels on network",
-            event.sender,
-            channel_cfg.name,
-        )
-
-
 def _log_archive_rejection(
     channel_cfg: ChannelConfig,
     event: IrcMessage,
@@ -959,12 +922,26 @@ def _log_private_fallback(
         )
 
 
-def _is_ambiguous_auto_network(config: AppConfig, channel_cfg: ChannelConfig, *, is_private: bool) -> bool:
-    return (
-        is_private
-        and not channel_cfg.search_bot
-        and sum(1 for channel in config.irc.channels if channel.network == channel_cfg.network) > 1
-    )
+def _private_channel_target(
+    config: AppConfig,
+    channel_cfg: ChannelConfig,
+    state: ChannelSearchState,
+    states: dict[tuple[str, str], ChannelSearchState],
+    event: IrcMessage,
+    searched: set[tuple[str, str]],
+) -> tuple[ChannelConfig, ChannelSearchState]:
+    if event.target.casefold() != config.irc.nick.casefold():
+        return channel_cfg, state
+    active = [other for key, other in states.items() if key[0] == channel_cfg.network and key in searched]
+    sender = event.sender.casefold()
+    pinned = [other for other in active if (other.pinned_search_bot or "").casefold() == sender]
+    if len(pinned) == 1:
+        return pinned[0].channel, pinned[0]
+    if not pinned:
+        observed = [other for other in active if other is not state and other.trusts_private_sender(event.sender)]
+        if len(observed) == 1:
+            return observed[0].channel, observed[0]
+    return channel_cfg, state
 
 
 def _collect_event_candidates(
@@ -975,24 +952,28 @@ def _collect_event_candidates(
     state: ChannelSearchState,
     summary: RunSummary,
     timeout_seconds: float,
+    states: dict[tuple[str, str], ChannelSearchState],
+    searched: set[tuple[str, str]],
 ) -> list[Candidate]:
     is_private = event.target.casefold() == config.irc.nick.casefold()
-    if _is_ambiguous_auto_network(config, channel_cfg, is_private=is_private):
-        _log_ambiguous_network_event(channel_cfg, config, event, state)
-        return []
+    target_cfg, target_state = (
+        _private_channel_target(config, channel_cfg, state, states, event, searched)
+        if is_private
+        else (channel_cfg, state)
+    )
     if is_private:
         private_candidates = _collect_private_archive_candidates(
-            channel_cfg, query, config, event, state, summary, timeout_seconds
+            target_cfg, query, config, event, target_state, summary, timeout_seconds
         )
         if private_candidates is not None:
             return private_candidates
-    matches_channel = _event_matches_channel(channel_cfg, event)
+    matches_channel = _event_matches_channel(target_cfg, event)
     if matches_channel:
-        candidate = state.parse(event)
+        candidate = target_state.parse(event)
         if candidate is not None:
             return [candidate]
     if is_private:
-        _log_private_fallback(channel_cfg, event, state, matches_channel=matches_channel)
+        _log_private_fallback(target_cfg, event, target_state, matches_channel=matches_channel)
     return []
 
 
@@ -1006,8 +987,9 @@ def _collect_channel_candidates(
     reply_seconds: float,
     clock: Callable[[], float],
     summary: RunSummary,
+    states: dict[tuple[str, str], ChannelSearchState],
+    searched: set[tuple[str, str]],
 ) -> list[Candidate]:
-    state.begin_query()
     if not _send_search_request(channel_cfg, query, irc, pacer, state, summary):
         return []
     deadline = clock() + reply_seconds
@@ -1023,7 +1005,9 @@ def _collect_channel_candidates(
         remaining = max(0.0, deadline - clock())
         if remaining <= 0:
             break
-        candidates.extend(_collect_event_candidates(channel_cfg, query, config, event, state, summary, remaining))
+        candidates.extend(
+            _collect_event_candidates(channel_cfg, query, config, event, state, summary, remaining, states, searched)
+        )
     logger.info(
         "search collection complete: network={} channel={} query={!r} candidates={}",
         channel_cfg.network,
@@ -1045,14 +1029,28 @@ def _collect_candidates(
 ) -> list[Candidate]:
     """Send a query to every available channel and collect parsed candidates."""
     candidates: list[Candidate] = []
+    for state in states.values():
+        state.begin_query()
+    searched: set[tuple[str, str]] = set()
     for network, channel_name in irc.available_channels():
         channel_cfg = _channel_config(config, network, channel_name)
         if channel_cfg is None:
             continue
         state = states.setdefault((network, channel_name), ChannelSearchState(channel_cfg))
+        searched.add((network, channel_name))
         candidates.extend(
             _collect_channel_candidates(
-                channel_cfg, query, config, irc, pacer, state, config.wait.search_reply_seconds, clock, summary
+                channel_cfg,
+                query,
+                config,
+                irc,
+                pacer,
+                state,
+                config.wait.search_reply_seconds,
+                clock,
+                summary,
+                states,
+                searched,
             )
         )
     return candidates

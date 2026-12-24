@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
 import math
+import os
 import re
+import shutil
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -13,6 +17,7 @@ from typing import TYPE_CHECKING
 
 import yaml
 from apscheduler.triggers.cron import CronTrigger
+from loguru import logger
 
 from bookarr.normalize import SUPPORTED_EXTENSIONS, sanitize_filename
 
@@ -225,11 +230,195 @@ def _path_is_file(path: Path, name: str) -> bool:
         raise ConfigError(f"cannot inspect {name} {path}: {exc}") from exc
 
 
-def _default_config_text() -> str:
-    text = yaml.safe_dump(_DEFAULTS, sort_keys=False, default_flow_style=False)
+def _yaml_config_text(data: Mapping[str, Any]) -> str:
+    text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False)
     if not text.endswith("\n"):
         text += "\n"
     return text
+
+
+def _default_config_text() -> str:
+    return _yaml_config_text(_DEFAULTS)
+
+
+def _config_list_identity(item: Mapping[str, Any]) -> tuple[str, str] | None:
+    name = item.get("name")
+    network = item.get("network")
+    if isinstance(name, str) and isinstance(network, str):
+        return network.casefold(), name.casefold()
+    return None
+
+
+def _fill_missing_list_defaults(defaults: list[Any], target: list[Any]) -> bool:
+    default_by_identity: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for item in defaults:
+        if isinstance(item, Mapping):
+            identity = _config_list_identity(item)
+            if identity is not None:
+                default_by_identity.setdefault(identity, item)
+    changed = False
+    for item in target:
+        if isinstance(item, dict):
+            identity = _config_list_identity(item)
+            default = default_by_identity.get(identity) if identity is not None else None
+            if default is not None:
+                changed = _fill_missing_defaults(default, item) or changed
+    return changed
+
+
+def _fill_missing_defaults(defaults: Mapping[str, Any], target: dict[str, Any]) -> bool:
+    changed = False
+    for key, default in defaults.items():
+        if key not in target:
+            target[key] = copy.deepcopy(default)
+            changed = True
+            continue
+        existing = target[key]
+        if isinstance(default, Mapping) and isinstance(existing, dict):
+            changed = _fill_missing_defaults(default, existing) or changed
+        elif isinstance(default, list) and isinstance(existing, list):
+            changed = _fill_missing_list_defaults(default, existing) or changed
+    return changed
+
+
+def _copy_owner(source: Path, target: Path) -> None:
+    chown = getattr(os, "chown", None)
+    if chown is None:
+        return
+    stat = source.stat()
+    with contextlib.suppress(OSError, NotImplementedError):
+        chown(target, stat.st_uid, stat.st_gid)
+
+
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_directory(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _rewrite_config_file(target: Path, text: str, expected_signature: tuple[int, int, bytes]) -> None:
+    payload = text.encode("utf-8")
+    staging: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent,
+            prefix=".bookarr-config-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            staging = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        shutil.copymode(target, staging)
+        _copy_owner(target, staging)
+        if _file_signature(target) != expected_signature:
+            raise OSError("configuration file changed during back-fill")
+        os.replace(staging, target)
+        _fsync_directory(target.parent)
+    except BaseException:
+        if staging is not None:
+            with contextlib.suppress(OSError):
+                staging.unlink(missing_ok=True)
+        raise
+
+
+def _file_signature(path: Path) -> tuple[int, int, bytes]:
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns, hashlib.sha256(path.read_bytes()).digest()
+
+
+def _create_backup_exclusive(staging: Path, backup: Path, owner_source: Path) -> bool:
+    try:
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError as exc:
+        if not backup.is_file():
+            raise OSError(f"backup path is not a regular file: {backup}") from exc
+        return False
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(staging.read_bytes())
+            handle.flush()
+            os.fsync(handle.fileno())
+        shutil.copystat(staging, backup)
+        _copy_owner(owner_source, backup)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            backup.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def _backup_config_file(target: Path, expected_signature: tuple[int, int, bytes]) -> bool:
+    backup = target.with_name(f"{target.name}.bak")
+    if backup.exists():
+        if backup.is_file():
+            return False
+        raise OSError(f"backup path is not a regular file: {backup}")
+    staging: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target.parent,
+            prefix=".bookarr-bak-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            staging = Path(handle.name)
+        shutil.copy2(target, staging)
+        _copy_owner(target, staging)
+        if _file_signature(staging) != expected_signature:
+            raise OSError("configuration file changed during back-up")
+        _fsync_file(staging)
+        created = False
+        try:
+            os.link(staging, backup)
+            created = True
+        except FileExistsError as exc:
+            if not backup.is_file():
+                raise OSError(f"backup path is not a regular file: {backup}") from exc
+        except OSError:
+            created = _create_backup_exclusive(staging, backup, target)
+        _fsync_directory(target.parent)
+        return created
+    finally:
+        if staging is not None:
+            with contextlib.suppress(OSError):
+                staging.unlink(missing_ok=True)
+
+
+def _backfill_config_file(target: Path) -> bool:
+    try:
+        before = _file_signature(target)
+        data = _load_yaml(target)
+        if not _fill_missing_defaults(_DEFAULTS, data):
+            return False
+        _parse_config(data, target.parent)
+        text = _yaml_config_text(data)
+        if _file_signature(target) != before:
+            raise OSError("configuration file changed during back-fill")
+        created_backup = _backup_config_file(target, before)
+        if _file_signature(target) != before:
+            if created_backup:
+                with contextlib.suppress(OSError):
+                    target.with_name(f"{target.name}.bak").unlink(missing_ok=True)
+            raise OSError("configuration file changed during back-fill")
+        _rewrite_config_file(target, text, before)
+    except (ConfigError, OSError, UnicodeError, yaml.YAMLError) as exc:
+        logger.warning("cannot back-fill configuration defaults in {}: {}", target, exc)
+        return False
+    logger.info("Back-filled missing configuration defaults at {}", target)
+    return True
 
 
 def _write_new_config(target: Path, text: str) -> bool:
@@ -251,18 +440,28 @@ def _write_new_config(target: Path, text: str) -> bool:
 
 
 def ensure_default_config(path: Path) -> bool:
-    """Write built-in defaults to path when it is absent; return True if written."""
+    """Write built-in defaults when path is absent; back-fill missing defaults when it exists.
+
+    Returns True when the file was created or rewritten with missing defaults.
+    """
     target = Path(path)
     if _path_exists(target, "configuration path"):
         if not _path_is_file(target, "configuration path"):
             raise ConfigError(f"configuration path is not a regular file: {target}")
-        return False
+        try:
+            resolved = target.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ConfigError(f"cannot resolve configuration file {target}: {exc}") from exc
+        return _backfill_config_file(resolved)
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         text = _default_config_text()
     except OSError as exc:
         raise ConfigError(f"cannot prepare configuration file {target}: {exc}") from exc
-    return _write_new_config(target, text)
+    written = _write_new_config(target, text)
+    if written:
+        logger.info("Generated default configuration at {}", target)
+    return written
 
 
 def _load_yaml(path: Path) -> dict[str, Any]:

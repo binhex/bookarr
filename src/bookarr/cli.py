@@ -278,14 +278,12 @@ def _search_config(ctx: CliContext, output_dir: str | None) -> AppConfig:
 
 
 def _ensure_config_file(ctx: CliContext) -> None:
-    """Generate the default config file if the target path is missing."""
+    """Generate a missing configuration file or back-fill missing default keys."""
     try:
         target = resolve_config_path(ctx.config_path, project_root=ctx.project_root)
-        written = ensure_default_config(target)
-    except ConfigError as exc:
+        ensure_default_config(target)
+    except (ConfigError, OSError) as exc:
         _fail(str(exc))
-    if written:
-        logger.info("Generated default configuration at {}", target)
 
 
 @cli.command()

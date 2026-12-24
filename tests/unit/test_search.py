@@ -362,6 +362,38 @@ def test_pinned_bot_notice_strips_italic_formatting():
     assert state.trusts_private_sender("SearchOok")
 
 
+def test_private_sender_observation_auto_detects_bot_on_custom_channel():
+    state = ChannelSearchState(ChannelConfig("#Custom", "net"))
+    state.observe_private_sender(
+        "Oatmeal", '<<SearchBot>> Your search for "Title" has been accepted. Searching...', "Title"
+    )
+    assert state.trusts_private_sender("Oatmeal")
+    assert not state.trusts_private_sender("OtherBot")
+
+
+def test_private_sender_observation_rejects_unpinned_sender_on_default_channel():
+    state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
+    state.observe_private_sender(
+        "Oatmeal", '<<SearchBot>> Your search for "Title" has been accepted. Searching...', "Title"
+    )
+    assert not state.trusts_private_sender("Oatmeal")
+
+
+def test_private_sender_observation_rejects_empty_sender_on_custom_channel():
+    state = ChannelSearchState(ChannelConfig("#Custom", "net"))
+    state.observe_private_sender("", '<<SearchBot>> Your search for "Title" has been accepted. Searching...', "Title")
+    assert not state.trusts_private_sender("")
+
+
+def test_private_sender_observation_only_trusts_first_custom_sender():
+    state = ChannelSearchState(ChannelConfig("#Custom", "net"))
+    notice = '<<SearchBot>> Your search for "Title" has been accepted. Searching...'
+    state.observe_private_sender("Oatmeal", notice, "Title")
+    state.observe_private_sender("Attacker", notice, "Title")
+    assert state.trusts_private_sender("Oatmeal")
+    assert not state.trusts_private_sender("Attacker")
+
+
 def test_private_sender_observation_accepts_punctuation_normalized_notice_query():
     state = ChannelSearchState(ChannelConfig("#Bookz", "undernet"))
     state.observe_private_sender(
@@ -898,7 +930,7 @@ def test_private_sender_observation_requires_live_notice_shape_and_query():
     assert state.trusts_private_sender("searcHOOK")
 
 
-def test_private_sender_observation_rejects_invalid_bot_and_channel_detected():
+def test_private_sender_observation_rejects_invalid_bot_and_trusts_custom_notice():
     state = ChannelSearchState(ChannelConfig("#Bookz", "undernet", search_command=""))
     state.observe_private_sender(
         "bad\rnick", '<<SearchBot>> Your search for "Title" has been accepted. Searching...', "Title"
@@ -908,7 +940,7 @@ def test_private_sender_observation_rejects_invalid_bot_and_channel_detected():
     custom.observe_private_sender(
         "SearchOok", '<<SearchBot>> Your search for "Title" has been accepted. Searching...', "Title"
     )
-    assert not custom.trusts_private_sender("SearchOok")
+    assert custom.trusts_private_sender("SearchOok")
     auto = ChannelSearchState(ChannelConfig("#Bookz", "undernet", search_command=""))
     assert auto.parse(msg("xdcc #5 First.epub", sender="BotX")) is not None
     assert not auto.trusts_private_sender("botx")

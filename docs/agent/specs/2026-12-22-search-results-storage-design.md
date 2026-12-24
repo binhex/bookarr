@@ -145,8 +145,9 @@ search:
   naming `search.results_dir`.
 - `search` keeps rejecting unknown keys, so `results_dir` is added to the allowed key set.
 - Generated config files written by `ensure_default_config` include `results_dir: searches`
-  because `_DEFAULTS["search"]` carries the key; existing config files are never rewritten
-  ([ADR 0005](../decisions/0005-config-auto-generation.md)).
+  because `_DEFAULTS["search"]` carries the key; existing config files are back-filled with
+  missing defaults on any valid run where defaults are missing
+  ([ADR 0009](../decisions/0009-config-backfill-missing-defaults.md)).
 
 CLI, a global option placed before the subcommand:
 

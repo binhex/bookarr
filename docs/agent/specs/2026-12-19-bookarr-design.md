@@ -139,9 +139,11 @@ database:
 
 - Relative paths (`search.output_dir`, `search.results_dir`, `logging.path`, `database.path`) resolve against the
   project root. The [config generation and IRC nickname design](2026-12-19-bookarr-config-nickname-design.md)
-  supersedes `--config` handling: an explicit relative `--config` resolves against the project root, and
-  a missing target (explicit or default `configs/bookarr.yaml`) is generated with built-in defaults on
-  the first valid command.
+  supersedes `--config` handling: an explicit relative `--config` resolves against the project root,
+  a missing target (explicit or default `configs/bookarr.yaml`) is generated with built-in defaults
+  on the first valid command; an existing target has missing defaults back-filled on a valid run
+  where defaults are missing, with existing values preserved and its original saved as
+  `<file>.bak` when no backup exists yet.
 - YAML partially overrides defaults (deep merge by key); lists such as `irc.channels` replace the
   default list wholesale.
 - CLI options override YAML values.
@@ -308,10 +310,19 @@ can be unit-tested with fakes.
   `!Bot filename` result lines, and sends each `!Bot filename` trigger to the channel. The
   downloaded archive is saved in the search results directory (`search.results_dir`, default
   `searches`) with a `.parsed.json` listing of every parsed candidate beside it. Archive offers
-  are accepted only from a configured `search_bot`, or from the pinned default channel bot
-  (`SearchOok` on `#Bookz`/undernet, `Search` on `#ebooks`/irchighway) after a current-query private
-  notice; custom channels without `search_bot` and ambiguous multi-channel networks ignore private
-  archives. Seen and warned offers reset per query; a failed download releases the offer claim for
+  are accepted from a configured `search_bot`, or with an empty `search_bot` from a private bot
+  observed this query after a private notice mentioning the query with a `<<SearchBot>>` marker
+  or `>> ... Searching for ...` wording: default
+  channels pin the bot (`SearchOok` on `#Bookz`/undernet, `Search` on `#ebooks`/irchighway) and
+  reject other senders, while custom channels auto-detect the first valid notice sender
+  (unauthenticated: anyone who sees the query can send a matching private notice and be trusted
+  for that query; pin `search_bot` on untrusted networks). Private notices and archives are
+  attributed to the channel whose pinned or observed bot matches the sender when unambiguous
+  (including late replies from a pinned or already-observed bot), and otherwise to the channel
+  currently being searched; on multi-channel networks delayed replies from unpinned custom bots
+  can still be attributed to the next channel, so pin `search_bot` on multi-channel or untrusted
+  networks.
+  Seen and warned offers reset per query; a failed download releases the offer claim for
   re-offer.
 
 ### Candidate selection and pack downloads

@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -431,15 +432,522 @@ def test_ensure_default_config_writes_full_plain_defaults(tmp_path):
     assert load_config(str(target), project_root=root) == defaults
 
 
-def test_ensure_default_config_creates_parents_and_never_overwrites(tmp_path):
+def test_ensure_default_config_creates_parents_and_backfills_with_backup(tmp_path):
     nested = tmp_path / "new" / "nested" / "bookarr.yaml"
     assert ensure_default_config(nested) is True
     assert nested.is_file()
     existing = tmp_path / "existing.yaml"
-    existing.write_text("wait:\n  search_seconds: 4\n", encoding="utf-8")
-    before = existing.read_bytes()
+    original = "# keep me\nwait:\n  search_seconds: 4\nsearch:\n  output_dir: books\n"
+    existing.write_text(original, encoding="utf-8")
+    assert ensure_default_config(existing) is True
+    backup = existing.with_name("existing.yaml.bak")
+    assert backup.read_text(encoding="utf-8") == original
+    after_first = existing.read_text(encoding="utf-8")
+    data = yaml.safe_load(after_first)
+    assert data["wait"]["search_seconds"] == 4
+    assert data["search"]["output_dir"] == "books"
+    assert data["search"]["output_pattern"] == "%a/%a - %t.%e"
+    assert data["search"]["results_dir"] == "searches"
+    assert data["search"]["prioritize_good_users"] is True
+    assert data["download"] == {"formats": ["epub"]}
+    loaded = load_config(str(existing), project_root=tmp_path)
+    assert loaded.wait.search_seconds == 4.0
+    assert loaded.search.output_pattern == "%a/%a - %t.%e"
     assert ensure_default_config(existing) is False
-    assert existing.read_bytes() == before
+    assert existing.read_text(encoding="utf-8") == after_first
+    assert backup.read_text(encoding="utf-8") == original
+
+
+def test_ensure_default_config_backfill_preserves_existing_nested_values(tmp_path):
+    target = tmp_path / "partial.yaml"
+    original = 'irc:\n  nick: custom\nsearch:\n  output_pattern: "%t.%e"\n'
+    target.write_text(original, encoding="utf-8")
+    assert ensure_default_config(target) is True
+    data = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert data["irc"]["nick"] == "custom"
+    assert data["irc"]["realname"] == "Bookarr"
+    assert data["irc"]["allow_private_dcc"] is False
+    assert data["irc"]["networks"] == {
+        "undernet": {"host": "irc.undernet.org", "port": 6667},
+        "irchighway": {"host": "irc.irchighway.net", "port": 6667},
+    }
+    assert [channel["name"] for channel in data["irc"]["channels"]] == ["#Bookz", "#ebooks"]
+    assert data["search"]["output_pattern"] == "%t.%e"
+    assert data["search"]["output_dir"] == "downloads"
+    assert target.with_name("partial.yaml.bak").read_text(encoding="utf-8") == original
+
+
+def test_ensure_default_config_backfill_failure_warns_and_keeps_file(tmp_path, monkeypatch):
+    from loguru import logger
+
+    target = tmp_path / "readonly.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+
+    def fail_copy(source, destination):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr("bookarr.config.shutil.copy2", fail_copy)
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_text(encoding="utf-8") == original
+    assert not target.with_name("readonly.yaml.bak").exists()
+    assert any("cannot back-fill configuration defaults" in line and str(target) in line for line in logged)
+
+
+def test_ensure_default_config_backfill_rewrite_failure_warns_and_keeps_file(tmp_path, monkeypatch):
+    from loguru import logger
+
+    target = tmp_path / "rewrite.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+
+    def fail_replace(source, destination):
+        if Path(destination) == target:
+            raise OSError("disk full")
+        return real_replace(source, destination)
+
+    real_replace = os.replace
+    monkeypatch.setattr("bookarr.config.os.replace", fail_replace)
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_text(encoding="utf-8") == original
+    assert target.with_name("rewrite.yaml.bak").read_text(encoding="utf-8") == original
+    assert not list(tmp_path.glob(".bookarr-*.tmp"))
+    assert any("cannot back-fill configuration defaults" in line and str(target) in line for line in logged)
+
+
+def test_ensure_default_config_backfill_fills_partial_channel_entry(tmp_path):
+    target = tmp_path / "partial-channels.yaml"
+    original = "irc:\n  channels:\n  - name: '#Bookz'\n    network: undernet\nsearch:\n  output_dir: downloads\n"
+    target.write_text(original, encoding="utf-8")
+    assert ensure_default_config(target) is True
+    data = yaml.safe_load(target.read_text(encoding="utf-8"))
+    channel = data["irc"]["channels"][0]
+    assert channel["search_command"] == "@search {query}"
+    assert channel["search_bot"] == ""
+    assert channel["result_pattern"] == ""
+    assert target.with_name("partial-channels.yaml.bak").read_text(encoding="utf-8") == original
+
+
+def test_ensure_default_config_backfill_preserves_existing_backup(tmp_path):
+    target = tmp_path / "existing-backup.yaml"
+    target.write_text("search:\n  output_dir: downloads\n", encoding="utf-8")
+    backup = target.with_name("existing-backup.yaml.bak")
+    backup.write_text("old backup content\n", encoding="utf-8")
+    assert ensure_default_config(target) is True
+    assert backup.read_text(encoding="utf-8") == "old backup content\n"
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["download"] == {"formats": ["epub"]}
+
+
+def test_ensure_default_config_backfill_partial_backup_copy_failure_keeps_target(tmp_path, monkeypatch):
+    target = tmp_path / "partial-copy.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+
+    def partial_copy(source, destination, *args, **kwargs):
+        Path(destination).write_bytes(b"partial backup")
+        raise OSError("disk full")
+
+    monkeypatch.setattr("bookarr.config.shutil.copy2", partial_copy)
+    assert ensure_default_config(target) is False
+    assert target.read_text(encoding="utf-8") == original
+    assert not target.with_name("partial-copy.yaml.bak").exists()
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_ensure_default_config_backfill_updates_symlink_target(tmp_path):
+    real = tmp_path / "real.yaml"
+    original = "search:\n  output_dir: books\n"
+    real.write_text(original, encoding="utf-8")
+    link = tmp_path / "link.yaml"
+    link.symlink_to(real)
+    assert ensure_default_config(link) is True
+    assert link.is_symlink()
+    assert link.resolve() == real
+    assert yaml.safe_load(real.read_text(encoding="utf-8"))["download"] == {"formats": ["epub"]}
+    assert real.with_name("real.yaml.bak").read_text(encoding="utf-8") == original
+    assert not link.with_name("link.yaml.bak").exists()
+
+
+def test_ensure_default_config_backfill_aborts_when_file_changes(tmp_path, monkeypatch):
+    target = tmp_path / "raced.yaml"
+    target.write_text("search:\n  output_dir: books\n", encoding="utf-8")
+    raced = "search:\n  output_dir: raced\n"
+    original_stat = target.stat()
+    real_copy2 = __import__("shutil").copy2
+
+    def racing_copy2(source, destination, *args, **kwargs):
+        result = real_copy2(source, destination, *args, **kwargs)
+        if Path(source) == target:
+            target.write_text(raced, encoding="utf-8")
+            os.utime(target, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr("bookarr.config.shutil.copy2", racing_copy2)
+    assert ensure_default_config(target) is False
+    assert target.read_text(encoding="utf-8") == raced
+    assert not target.with_name("raced.yaml.bak").exists()
+
+
+def test_ensure_default_config_backfill_rewrite_cleans_staging_on_interrupt(tmp_path, monkeypatch):
+    target = tmp_path / "interrupt.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    real_copymode = __import__("shutil").copymode
+
+    def interrupt_copymode(source, destination, *args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr("bookarr.config.shutil.copymode", interrupt_copymode)
+    with pytest.raises(KeyboardInterrupt):
+        ensure_default_config(target)
+    assert target.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob(".*.tmp")) == []
+    assert real_copymode is not None
+
+
+def test_ensure_default_config_backfill_dump_error_warns_and_keeps_file(tmp_path, monkeypatch):
+    from loguru import logger
+
+    target = tmp_path / "dump-error.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+
+    def fail_dump(data):
+        raise yaml.YAMLError("boom")
+
+    monkeypatch.setattr("bookarr.config._yaml_config_text", fail_dump)
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_text(encoding="utf-8") == original
+    assert not target.with_name("dump-error.yaml.bak").exists()
+    assert any("cannot back-fill configuration defaults" in line for line in logged)
+
+
+def test_ensure_default_config_backfill_rejects_non_file_backup_path(tmp_path):
+    from loguru import logger
+
+    target = tmp_path / "dir-backup.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    backup = target.with_name("dir-backup.yaml.bak")
+    backup.mkdir()
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_text(encoding="utf-8") == original
+    assert backup.is_dir()
+    assert any("cannot back-fill configuration defaults" in line for line in logged)
+
+
+def test_ensure_default_config_backfill_aborts_when_file_changes_during_rewrite(tmp_path, monkeypatch):
+    target = tmp_path / "rewrite-race.yaml"
+    target.write_text("search:\n  output_dir: books\n", encoding="utf-8")
+    raced = "search:\n  output_dir: raced\n"
+    original_stat = target.stat()
+    real_copymode = __import__("shutil").copymode
+
+    def racing_copymode(source, destination, *args, **kwargs):
+        result = real_copymode(source, destination, *args, **kwargs)
+        if Path(source) == target:
+            target.write_text(raced, encoding="utf-8")
+            os.utime(target, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        return result
+
+    monkeypatch.setattr("bookarr.config.shutil.copymode", racing_copymode)
+    assert ensure_default_config(target) is False
+    assert target.read_text(encoding="utf-8") == raced
+
+
+def test_ensure_default_config_backfill_preserves_existing_lists(tmp_path):
+    target = tmp_path / "list-preservation.yaml"
+    original = "download:\n  formats:\n  - mobi\nirc:\n  channels:\n  - name: '#Custom'\n    network: undernet\n"
+    target.write_text(original, encoding="utf-8")
+    assert ensure_default_config(target) is True
+    data = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert data["download"]["formats"] == ["mobi"]
+    assert data["irc"]["channels"] == [{"name": "#Custom", "network": "undernet"}]
+
+
+def test_ensure_default_config_backfill_matches_channel_identity_case_insensitively(tmp_path):
+    target = tmp_path / "case-channel.yaml"
+    original = "irc:\n  channels:\n  - name: '#bookz'\n    network: undernet\n"
+    target.write_text(original, encoding="utf-8")
+    assert ensure_default_config(target) is True
+    data = yaml.safe_load(target.read_text(encoding="utf-8"))
+    channel = data["irc"]["channels"][0]
+    assert channel["search_command"] == "@search {query}"
+    assert channel["search_bot"] == ""
+    assert channel["result_pattern"] == ""
+
+
+def test_ensure_default_config_backfill_invalid_yaml_warns_and_keeps_file(tmp_path):
+    from loguru import logger
+
+    target = tmp_path / "invalid-yaml.yaml"
+    original = "search: [unclosed\n"
+    target.write_text(original, encoding="utf-8")
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_text(encoding="utf-8") == original
+    assert not target.with_name("invalid-yaml.yaml.bak").exists()
+    assert any("cannot back-fill configuration defaults" in line and str(target) in line for line in logged)
+
+
+def test_ensure_default_config_backfill_read_error_warns_and_keeps_file(tmp_path, monkeypatch):
+    from loguru import logger
+
+    target = tmp_path / "unreadable.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    real_read_text = Path.read_text
+
+    def fail_read_text(self, *args, **kwargs):
+        if self == target:
+            raise OSError("read denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_read_text)
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_bytes() == original.encode("utf-8")
+    assert not target.with_name("unreadable.yaml.bak").exists()
+    assert any("cannot back-fill configuration defaults" in line and str(target) in line for line in logged)
+
+
+def test_ensure_default_config_backfill_skips_invalid_config(tmp_path):
+    from loguru import logger
+
+    target = tmp_path / "invalid-config.yaml"
+    original = "irc:\n  channels:\n  - name: '#custom'\n    network: unknownnet\n"
+    target.write_text(original, encoding="utf-8")
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_text(encoding="utf-8") == original
+    assert not target.with_name("invalid-config.yaml.bak").exists()
+    assert any("cannot back-fill configuration defaults" in line and str(target) in line for line in logged)
+
+
+def test_ensure_default_config_backfill_backup_creation_race_preserves_existing(tmp_path, monkeypatch):
+    target = tmp_path / "backup-race.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    backup = target.with_name("backup-race.yaml.bak")
+    backup.write_text("concurrent backup\n", encoding="utf-8")
+    real_exists = Path.exists
+    monkeypatch.setattr(Path, "exists", lambda self: False if self == backup else real_exists(self))
+    assert ensure_default_config(target) is True
+    assert backup.read_text(encoding="utf-8") == "concurrent backup\n"
+
+
+def test_ensure_default_config_backfill_cleanup_error_does_not_mask_backup_error(tmp_path, monkeypatch):
+    from loguru import logger
+
+    target = tmp_path / "cleanup-backup.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    real_unlink = Path.unlink
+
+    def fail_copy(source, destination, *args, **kwargs):
+        raise OSError("copy denied")
+
+    def fail_unlink(self, *args, **kwargs):
+        if self.name.endswith(".tmp"):
+            raise OSError("cleanup boom")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr("bookarr.config.shutil.copy2", fail_copy)
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_text(encoding="utf-8") == original
+    assert any("copy denied" in line for line in logged)
+    assert not any("cleanup boom" in line for line in logged)
+
+
+def test_ensure_default_config_backfill_cleanup_error_does_not_mask_rewrite_error(tmp_path, monkeypatch):
+    from loguru import logger
+
+    target = tmp_path / "cleanup-rewrite.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    real_replace = os.replace
+    real_unlink = Path.unlink
+
+    def fail_replace(source, destination):
+        if Path(destination) == target:
+            raise OSError("replace denied")
+        return real_replace(source, destination)
+
+    def fail_unlink(self, *args, **kwargs):
+        if self.name.endswith(".tmp"):
+            raise OSError("cleanup boom")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr("bookarr.config.os.replace", fail_replace)
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_text(encoding="utf-8") == original
+    assert any("replace denied" in line for line in logged)
+    assert not any("cleanup boom" in line for line in logged)
+
+
+def test_ensure_default_config_backfill_falls_back_when_hardlinks_unsupported(tmp_path, monkeypatch):
+    target = tmp_path / "nohardlink.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+
+    def fail_link(source, destination):
+        raise OSError("hard links unsupported")
+
+    monkeypatch.setattr("bookarr.config.os.link", fail_link)
+    assert ensure_default_config(target) is True
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["download"] == {"formats": ["epub"]}
+    assert target.with_name("nohardlink.yaml.bak").read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_ensure_default_config_backfill_preserves_owner(tmp_path, monkeypatch):
+    target = tmp_path / "owned.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    expected = (target.stat().st_uid, target.stat().st_gid)
+    calls: list[tuple[Path, int, int]] = []
+    real_chown = os.chown
+
+    def record_chown(path, uid, gid):
+        calls.append((Path(path), uid, gid))
+        return real_chown(path, uid, gid)
+
+    monkeypatch.setattr("bookarr.config.os.chown", record_chown)
+    assert ensure_default_config(target) is True
+    assert any((uid, gid) == expected for _, uid, gid in calls)
+
+
+def test_ensure_default_config_backfill_preserves_file_modes(tmp_path):
+    target = tmp_path / "moded.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    target.chmod(0o640)
+    assert ensure_default_config(target) is True
+    assert target.stat().st_mode & 0o777 == 0o640
+    backup = target.with_name("moded.yaml.bak")
+    assert backup.read_text(encoding="utf-8") == original
+    assert backup.stat().st_mode & 0o777 == 0o640
+
+
+def test_ensure_default_config_backfill_fallback_preserves_concurrent_backup(tmp_path, monkeypatch):
+    target = tmp_path / "fallback-race.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    backup = target.with_name("fallback-race.yaml.bak")
+
+    def link_then_fail(source, destination):
+        backup.write_text("concurrent backup\n", encoding="utf-8")
+        raise OSError("hard links unsupported")
+
+    monkeypatch.setattr("bookarr.config.os.link", link_then_fail)
+    assert ensure_default_config(target) is True
+    assert backup.read_text(encoding="utf-8") == "concurrent backup\n"
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["download"] == {"formats": ["epub"]}
+
+
+def test_ensure_default_config_backfill_rejects_torn_backup_copy(tmp_path, monkeypatch):
+    from loguru import logger
+
+    target = tmp_path / "torn.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+
+    def torn_copy(source, destination, *args, **kwargs):
+        Path(destination).write_bytes(b"torn backup")
+
+    monkeypatch.setattr("bookarr.config.shutil.copy2", torn_copy)
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_text(encoding="utf-8") == original
+    assert not target.with_name("torn.yaml.bak").exists()
+    assert any("cannot back-fill configuration defaults" in line for line in logged)
+
+
+def test_ensure_default_config_backfill_handles_missing_chown(tmp_path, monkeypatch):
+    target = tmp_path / "nochown.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    monkeypatch.delattr(os, "chown", raising=False)
+    assert ensure_default_config(target) is True
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["download"] == {"formats": ["epub"]}
+
+
+def test_ensure_default_config_backfill_handles_long_basename(tmp_path):
+    target = tmp_path / ("a" * 240 + ".yaml")
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    assert ensure_default_config(target) is True
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["download"] == {"formats": ["epub"]}
+    assert target.with_name(target.name + ".bak").read_text(encoding="utf-8") == original
+
+
+def test_ensure_default_config_backfill_fsync_failure_warns_and_keeps_file(tmp_path, monkeypatch):
+    from loguru import logger
+
+    target = tmp_path / "fsync.yaml"
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+
+    def fail_fsync(fd):
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr("bookarr.config.os.fsync", fail_fsync)
+    logged: list[str] = []
+    handler_id = logger.add(lambda message: logged.append(str(message)), level="WARNING")
+    try:
+        assert ensure_default_config(target) is False
+    finally:
+        logger.remove(handler_id)
+    assert target.read_text(encoding="utf-8") == original
+    assert any("fsync failed" in line for line in logged)
 
 
 def test_ensure_default_config_does_not_overwrite_concurrent_creation(tmp_path, monkeypatch):

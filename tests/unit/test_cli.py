@@ -399,6 +399,100 @@ def test_valid_search_generates_default_config_before_runner(tmp_path, monkeypat
     assert "Generated default configuration" in result.output and str(target) in result.output
 
 
+def test_valid_search_backfills_existing_config_before_runner(tmp_path, monkeypatch, isolated_project_root):
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    target.parent.mkdir(parents=True)
+    original = "# keep backup\nsearch:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        captured["pattern"] = config.search.output_pattern
+        captured["output_dir"] = config.search.output_dir
+        return RunSummary(queries=1)
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    result = CliRunner().invoke(cli, base_opts(tmp_path) + ["search", "--title", "T"])
+    assert result.exit_code == 0
+    assert captured["pattern"] == "%a/%a - %t.%e"
+    assert captured["output_dir"] == isolated_project_root / "books"
+    data = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert data["search"]["output_dir"] == "books"
+    assert data["search"]["output_pattern"] == "%a/%a - %t.%e"
+    assert target.with_name("bookarr.yaml.bak").read_text(encoding="utf-8") == original
+    assert "Back-filled missing configuration defaults" in result.output and str(target.resolve()) in result.output
+
+
+def test_invalid_usage_does_not_backfill_existing_config(tmp_path, isolated_project_root):
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    target.parent.mkdir(parents=True)
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    result = CliRunner().invoke(cli, base_opts(tmp_path) + ["search"])
+    assert result.exit_code == 1
+    assert target.read_text(encoding="utf-8") == original
+    assert not target.with_name("bookarr.yaml.bak").exists()
+
+
+def test_backfill_failure_warns_and_continues_runner(tmp_path, monkeypatch, isolated_project_root):
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    target.parent.mkdir(parents=True)
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    called = []
+
+    def fake_run_search(config, queries, *, irc, repository):
+        called.append(True)
+        return RunSummary(queries=1)
+
+    def fail_copy(source, destination):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    monkeypatch.setattr("bookarr.config.shutil.copy2", fail_copy)
+    result = CliRunner().invoke(cli, base_opts(tmp_path) + ["search", "--title", "T"])
+    assert result.exit_code == 0 and called == [True]
+    assert target.read_text(encoding="utf-8") == original
+    assert "cannot back-fill configuration defaults" in result.output
+
+
+def test_backfill_does_not_persist_cli_overrides(tmp_path, monkeypatch, isolated_project_root):
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    target.parent.mkdir(parents=True)
+    original = "irc:\n  nick: from-yaml\nsearch:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    captured = {}
+
+    def fake_run_search(config, queries, *, irc, repository):
+        captured["nick"] = config.irc.nick
+        captured["formats"] = config.download.formats
+        captured["pattern"] = config.search.output_pattern
+        return RunSummary(queries=1)
+
+    monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
+    result = CliRunner().invoke(
+        cli,
+        base_opts(tmp_path)
+        + [
+            "--nick",
+            "alice",
+            "--format",
+            "mobi",
+            "--output-pattern",
+            "%t.%e",
+            "search",
+            "--title",
+            "T",
+        ],
+    )
+    assert result.exit_code == 0
+    assert captured == {"nick": "alice", "formats": (".mobi",), "pattern": "%t.%e"}
+    data = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert data["irc"]["nick"] == "from-yaml"
+    assert data["download"]["formats"] == ["epub"]
+    assert data["search"]["output_pattern"] == "%a/%a - %t.%e"
+
+
 def test_search_with_nick_generates_default_bookarr(tmp_path, monkeypatch, isolated_project_root):
     captured = {}
 
@@ -449,7 +543,7 @@ def test_explicit_absolute_config_generated_before_runner(tmp_path, monkeypatch,
     assert yaml.safe_load(target.read_text(encoding="utf-8"))["irc"]["nick"] == "bookarr"
 
 
-def test_existing_config_preserved_on_valid_run(tmp_path, monkeypatch, isolated_project_root):
+def test_existing_config_preserved_and_backfilled_on_valid_run(tmp_path, monkeypatch, isolated_project_root):
     target = isolated_project_root / "configs" / "bookarr.yaml"
     target.parent.mkdir(parents=True)
     target.write_text("wait:\n  search_seconds: 4\n", encoding="utf-8")
@@ -463,7 +557,10 @@ def test_existing_config_preserved_on_valid_run(tmp_path, monkeypatch, isolated_
     monkeypatch.setattr("bookarr.cli.run_search", fake_run_search)
     result = CliRunner().invoke(cli, base_opts(tmp_path) + ["search", "--title", "T"])
     assert result.exit_code == 0 and captured["search_seconds"] == 4.0
-    assert target.read_bytes() == before
+    data = yaml.safe_load(target.read_text(encoding="utf-8"))
+    assert data["wait"]["search_seconds"] == 4
+    assert data["search"]["output_pattern"] == "%a/%a - %t.%e"
+    assert target.with_name("bookarr.yaml.bak").read_bytes() == before
 
 
 def test_invalid_and_help_invocations_do_not_generate_config(tmp_path, monkeypatch, isolated_project_root):
@@ -545,6 +642,44 @@ def test_valid_backlog_and_schedule_generate_config_after_validation(tmp_path, m
     second = runner.invoke(cli, base_opts(tmp_path) + ["backlog", "--library", str(library), "--schedule", "0 4 * * *"])
     assert second.exit_code == 0
     assert calls[-1] == ("schedule", "0 4 * * *", True, True)
+
+
+def test_valid_backlog_backfills_existing_config_before_runner(tmp_path, monkeypatch, isolated_project_root):
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    target.parent.mkdir(parents=True)
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    library = tmp_path / "lib"
+    library.mkdir()
+    captured = {}
+
+    def fake_run_backlog(config, library_paths, *, irc, repository):
+        captured["pattern"] = config.search.output_pattern
+        return RunSummary()
+
+    monkeypatch.setattr("bookarr.cli.run_backlog", fake_run_backlog)
+    result = CliRunner().invoke(cli, base_opts(tmp_path) + ["backlog", "--library", str(library)])
+    assert result.exit_code == 0
+    assert captured["pattern"] == "%a/%a - %t.%e"
+    assert yaml.safe_load(target.read_text(encoding="utf-8"))["search"]["output_pattern"] == "%a/%a - %t.%e"
+    assert target.with_name("bookarr.yaml.bak").read_text(encoding="utf-8") == original
+
+
+def test_invalid_backlog_does_not_backfill_existing_config(tmp_path, isolated_project_root):
+    target = isolated_project_root / "configs" / "bookarr.yaml"
+    target.parent.mkdir(parents=True)
+    original = "search:\n  output_dir: books\n"
+    target.write_text(original, encoding="utf-8")
+    library = tmp_path / "lib"
+    library.mkdir()
+    for args in (
+        base_opts(tmp_path) + ["backlog", "--library", str(tmp_path / "missing")],
+        base_opts(tmp_path) + ["backlog", "--library", str(library), "--schedule", "bad cron"],
+    ):
+        result = CliRunner().invoke(cli, args)
+        assert result.exit_code == 1
+        assert target.read_text(encoding="utf-8") == original
+        assert not target.with_name("bookarr.yaml.bak").exists()
 
 
 def test_unavailable_network_failure_exits_2(tmp_path, monkeypatch, isolated_project_root):

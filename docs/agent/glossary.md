@@ -53,7 +53,11 @@ path.
 An IRC search result for an author detected in a library path that does not match any owned book.
 
 **Generated config**:
-The YAML configuration file written with all built-in default options when the target configuration file does not exist.
+The YAML configuration file written with all built-in default options when the target configuration
+file does not exist; an existing config file is back-filled with missing defaults on any valid run
+where defaults are missing, keeping its original as `<file>.bak` beside the resolved target file
+when no backup exists yet (an existing backup is kept; the real target's name for a symlinked
+config).
 _Avoid_: template config, bootstrap config
 
 **IRC nickname**:

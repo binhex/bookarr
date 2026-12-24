@@ -97,8 +97,9 @@ download:
 - Unknown values raise a `ConfigError` listing the allowed formats as `azw, azw3, epub, mobi, pdf`.
 - Unknown keys under `download` raise a `ConfigError` like other sections.
 - Generated config files written by `ensure_default_config` include `download.formats: [epub]`
-  because `_DEFAULTS` carries the key. Existing config files are never rewritten or back-filled
-  ([ADR 0005](../decisions/0005-config-auto-generation.md)).
+  because `_DEFAULTS` carries the key. Existing config files are back-filled with missing defaults
+  on any valid run where defaults are missing, including `download.formats`
+  ([ADR 0009](../decisions/0009-config-backfill-missing-defaults.md)).
 
 CLI, a global option placed before the subcommand:
 

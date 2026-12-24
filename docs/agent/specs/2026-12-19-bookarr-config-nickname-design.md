@@ -2,7 +2,7 @@
 
 Date: 2026-12-19
 Status: Draft for user review
-Related: [ADR 0005](../decisions/0005-config-auto-generation.md), [glossary](../glossary.md)
+Related: [ADR 0005](../decisions/0005-config-auto-generation.md), [ADR 0009](../decisions/0009-config-backfill-missing-defaults.md), [glossary](../glossary.md)
 
 This spec amends the original [Bookarr design](2026-12-19-bookarr-design.md) for two first-run
 usability issues and the IRC registration crash they exposed. Where this spec conflicts with the
@@ -36,7 +36,7 @@ are replaced by the first-run generation rules below.
 
 ### Non-Goals
 
-- No config migration, key back-filling, or rewriting of existing config files.
+- No config migration, key back-filling (beyond the initial config defaults added by the config generation/back-fill step), or rewriting of existing config values.
 - No XDG, environment-only, or multi-file config discovery.
 - No NickServ/authentication, no TLS, no alternate-nick fallback, and no CLI `--realname` option.
 - No comments or documentation annotations written into the generated YAML.
@@ -48,7 +48,7 @@ are replaced by the first-run generation rules below.
 | --- | --- | --- |
 | Missing target config file is generated at the explicit `--config PATH` when given, otherwise at `<project_root>/configs/bookarr.yaml`. | Keep missing explicit `--config` as an error; generate only the default path. | [ADR 0005](../decisions/0005-config-auto-generation.md), **Generated config** |
 | Relative explicit `--config` paths resolve against the project root. | Resolve relative explicit paths against the current working directory. | [ADR 0005](../decisions/0005-config-auto-generation.md) |
-| Generation creates missing parent directories, never overwrites an existing config file, and exits cleanly with an error if writing is impossible. | Require existing parent directory; fill missing defaults into existing files. | [ADR 0005](../decisions/0005-config-auto-generation.md) |
+| Generation creates missing parent directories, exits cleanly with an error if creating a missing file is impossible, and back-fills missing default keys into existing config files (preserving existing values and saving the original as `<file>.bak` when no backup exists yet; invalid back-fill candidates leave the file unchanged; back-fill failures warn and continue). | Require an existing parent directory; never modify existing files or fill missing defaults into existing files. | [ADR 0005](../decisions/0005-config-auto-generation.md), [ADR 0009](../decisions/0009-config-backfill-missing-defaults.md) |
 | Generated content is full plain-YAML built-in defaults, including `irc.nick: bookarr`, with no comments and no persistence of CLI overrides from that run. | Write README-style comments; persist effective values including CLI overrides. | [ADR 0005](../decisions/0005-config-auto-generation.md), **Generated config** |
 | Generate only after command inputs validate, before network/database work; invalid usage and `--help`/`--version` create no file. | Generate at config load; generate on invalid input; generate on help/version. | [ADR 0005](../decisions/0005-config-auto-generation.md) |
 | Add top-level `--nick NICK` overriding `irc.nick` (default `bookarr`), with precedence CLI > YAML > built-in defaults. | `--nickname`; accept both aliases. | **IRC nickname** |
@@ -92,8 +92,7 @@ Add one shared config path resolver used by both loading and generation:
   still `ConfigError`).
 - If the target is absent, use an empty override mapping over built-in defaults.
 - Deep-merge YAML over defaults, parse/validate, then apply CLI overrides as today.
-- An existing partial config file is never rewritten; missing keys continue to come from built-in
-  defaults in memory.
+- An existing partial config file is back-filled with missing built-in defaults on any valid run where defaults are missing (original copied to `<file>.bak` beside the resolved target file when no backup exists yet; existing values preserved); `load_config` itself remains read-only and supplies missing keys in memory.
 
 ### 2. First-run config generation
 
@@ -101,19 +100,31 @@ Add a generation operation in the config layer that takes the resolved target pa
 the built-in default mapping when the target is absent:
 
 - Create missing parent directories recursively.
-- Never overwrite or truncate an existing target. If a regular file already exists, leave it
-  intact and do not write. If the target path exists but is not a regular file (for example a
-  directory), raise `ConfigError`. Use exclusive creation semantics; if a concurrent creator wins
-  the race with a regular file, leave that file intact and do not overwrite it.
+- Never overwrite or truncate existing values in an existing target. If a regular file already
+  exists, back-fill missing built-in defaults recursively (including matching `irc.channels`
+  entries by network/name), preserving existing values and saving the original to `<file>.bak`
+  beside the resolved target file only when no backup exists (creating the backup atomically so a
+  concurrently created backup is preserved, falling back to an exclusive-create copy when hard
+  links are unavailable); verify the backup staging copy against the pre-backfill signature
+  before linking, remove a newly created backup if the post-backup check aborts, fsync staging
+  files before replace/link and preserve mode/ownership best-effort; resolve symlinked targets so
+  the real file is updated.
+  Validate the filled configuration with the built-in parser before any backup or rewrite; on
+  validation failure leave the target unchanged and warn. If the
+  target path exists but is not a regular file (for example a directory), raise `ConfigError`.
+  Use exclusive creation semantics for a missing target; if a concurrent creator wins the race
+  with a regular file, leave that file intact and do not overwrite it.
 - Serialize all built-in defaults as plain YAML with no comments, preserving section/key order and
   ending with a newline. The file must round-trip through `load_config` to an `AppConfig` equal to
   the built-in defaults. All sections/keys are present, including `irc.nick: bookarr`,
   `irc.realname`, `irc.allow_private_dcc`, both default networks and channels with all per-channel
   fields, `search`, `download` (`formats: [epub]`), all five `wait` values, all four `retry` values,
   `logging`, and `database`.
-- On any filesystem error (parent creation, permission, target is a directory, write failure),
-  remove any partial regular file created by this attempt and raise `ConfigError`; the CLI reports
-  it and exits 1 before repository, scheduler or IRC work.
+- On any filesystem error while creating a missing target (parent creation, permission, target
+  is a directory, write failure), remove any partial regular file created by this attempt and raise
+  `ConfigError`; the CLI reports it and exits 1 before repository, scheduler or IRC work. Existing
+  file back-fill read, validation, backup or write failures instead log a warning and the run
+  continues with the loaded config/defaults.
 - A successful creation is logged at `INFO` with the written path.
 
 The generated YAML contains these built-in default values (formatting may vary as long as it is
@@ -144,6 +155,8 @@ irc:
       result_pattern: ""
 search:
   output_dir: downloads
+  output_pattern: '%a/%a - %t.%e'
+  results_dir: searches
   prioritize_good_users: true
 download:
   formats:
@@ -195,8 +208,8 @@ is generated at that resolved PATH after input validation.
   characters, non-ASCII, over 30 characters, and invalid first/remaining characters). Invalid
   `--nick` exits 1 cleanly during global option validation, before config generation and before
   any IRC connection.
-- `--nick` is runtime-only: it never rewrites an existing config and is not written into a config
-  file generated by that invocation (the generated file still contains `nick: bookarr`).
+- `--nick` is runtime-only: it does not persist into an existing or newly generated config file
+  (a generated file still contains `nick: bookarr`; an existing file keeps its own value).
 
 ### 5. IRC nickname rejection
 
@@ -223,8 +236,9 @@ is generated at that resolved PATH after input validation.
 ## Errors and Exit Codes
 
 - Invalid config path (empty/control/`~user` resolution failure), invalid YAML/config values,
-  invalid `--nick`, invalid command inputs, or config generation/write failure: exit 1 with a
-  clear stderr message and no traceback; no config file is written for validation failures.
+  invalid `--nick`, invalid command inputs, or failure creating a missing config file: exit 1
+  with a clear stderr message and no traceback; no config file is written for validation failures.
+  Existing-file back-fill failures (including validation failures) warn and continue.
 - A valid run where one or more networks cannot register (including nickname rejection): continue
   other networks, log clear failure details, complete the run, and exit 2 if the summary records
   failures.
@@ -238,12 +252,14 @@ is generated at that resolved PATH after input validation.
   command input validation for `search` and `backlog`; clean generation error handling.
 - `src/bookarr/irc_client.py`: source guard in message/CTCP dispatch; clearer registration failure
   reporting with network/nick/reason; keep no-fallback behaviour.
-- `README.md`: document generated `configs/bookarr.yaml` / explicit `--config` creation, no
-  overwrite, project-root relative config paths, `--nick`, generated YAML defaults, and updated
-  custom-config phrasing.
+- `README.md`: document generated `configs/bookarr.yaml` / explicit `--config` creation,
+  existing-file back-fill with `.bak` backup, project-root relative config paths, `--nick`,
+  generated YAML defaults, and updated custom-config phrasing.
 - Tests under `tests/unit/`: update obsolete missing-explicit-config expectations; add coverage for
-  path resolution, generation content/round-trip/parents/no-overwrite/failure, CLI timing and
-  `--nick`, IRC source-less NOTICE/CTCP handling, and registration rejection reporting.
+  path resolution, generation content/round-trip/parents/failure, back-fill with
+  existing values/backup preservation/partial channel entries/symlink targets/change detection/
+  invalid-config skip/backup-creation race/cleanup-error handling,
+  CLI timing and `--nick`, IRC source-less NOTICE/CTCP handling, and registration rejection reporting.
 - `docs/agent/glossary.md`, `docs/agent/decisions/0005-config-auto-generation.md`, and this spec.
 - Behavior-preserving complexity refactors from tech-debt remediation also touch `src/bookarr/runner.py`,
   `src/bookarr/library.py`, `src/bookarr/search.py`, and `src/bookarr/xdcc.py`, plus extracted private
@@ -255,7 +271,9 @@ is generated at that resolved PATH after input validation.
 - **Config path/generation (unit):** default path and relative explicit `--config` resolve against
   project root; `~` and absolute paths preserve meaning; empty/control/`~user` errors are
   `ConfigError`; `load_config` never writes; generation writes full plain YAML defaults and
-  round-trips; parent dirs are created; existing file bytes remain unchanged; failed generation
+  round-trips; parent dirs are created; an existing partial config receives missing defaults
+  with existing values preserved and an original `.bak` backup (existing backup preserved);
+  symlink targets are resolved; concurrent file changes abort the back-fill; failed generation
   raises `ConfigError` and leaves no partial file.
 - **CLI (unit/integration with patched runners):** first valid `search` and one-shot/scheduled
   `backlog` create the config at default or explicit relative/absolute path before invoking
@@ -277,8 +295,9 @@ is generated at that resolved PATH after input validation.
   satisfies the timing decision.
 - Resolve relative explicit `--config` paths against the project root in one shared resolver so
   reading and generation cannot drift.
-- Use exclusive creation and delete any partial file on write failure to enforce the settled
-  never-overwrite and clean-failure rules.
+- Use exclusive creation and delete any partial file on write failure for a missing target;
+  existing regular files are back-filled with missing defaults (`.bak` backup retained, symlink
+  target resolved) and never lose existing values.
 - Keep global override/config validation in the group callback; generation happens after
   subcommand input validation, so any invalid global or command input produces no file.
 - Validate `--nick` with the existing nickname rules and non-empty string validation; report errors
@@ -292,12 +311,16 @@ is generated at that resolved PATH after input validation.
 
 ## Risks and Assumptions
 
-- First-run generation requires write permission to the project root (`configs/` default) or the
-  explicit config target's parent directory; read-only installs now fail with a clear exit-1 error
-  instead of silently using defaults. If `get_project_root()` falls back to CWD outside a checkout,
-  the default config location is CWD-relative as with other default paths.
-- Existing partial config files are not updated with newly added built-in keys; defaults continue
-  to fill missing keys in memory only.
+- First-run generation of a missing target requires write permission to the project root
+  (`configs/` default) or the explicit config target's parent directory; read-only installs fail
+  with a clear exit-1 error instead of silently using defaults. Existing-file back-fill write
+  failures warn and continue. If `get_project_root()` falls back to CWD outside a checkout, the
+  default config location is CWD-relative as with other default paths.
+- Existing partial config files are back-filled with newly added built-in defaults on any valid
+  run where defaults are missing (existing values preserved, original `.bak` retained when first
+  created, symlink targets resolved, concurrent changes abort with a warning, invalid candidates
+  are left unchanged with a warning); write failures log a warning and continue with loaded
+  config/defaults.
 - Source-less NOTICE parsing (`source=None`) was verified against jaraco `irc` line handling, but
   live Undernet behavior is not exercised by automated tests; the guard covers any missing source
   or nick.
@@ -308,7 +331,9 @@ is generated at that resolved PATH after input validation.
    `<project_root>/configs/bookarr.yaml` containing all built-in defaults as plain YAML, and a
    subsequent run loads it without overwriting user edits.
 2. `bookarr --config path/to/config.yaml ...` creates missing parent directories and full defaults
-   at the project-root-resolved target; an existing target is never overwritten.
+   at the project-root-resolved target; an existing target has missing defaults back-filled on a
+   valid run with existing values preserved and the original copied to `<file>.bak` beside the
+   resolved target file when no backup exists yet (real target name for symlinks).
 3. Invalid command inputs, invalid config overrides, `--help`, and `--version` leave a missing
    config absent; generation failure exits 1 cleanly.
 4. `bookarr --nick alice ...` connects with nickname `alice`; YAML `irc.nick` and default
