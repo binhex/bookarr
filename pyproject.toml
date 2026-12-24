@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "Bookarr"
-version = "1.8.0"
+version = "1.8.1"
 description = "Download e-books from IRC channels"
 readme = "README.md"
 requires-python = ">=3.12"
