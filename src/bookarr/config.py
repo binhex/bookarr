@@ -249,35 +249,52 @@ def _config_list_identity(item: Mapping[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def _fill_missing_list_defaults(defaults: list[Any], target: list[Any]) -> bool:
+def _collect_default_list_entries(defaults: list[Any]) -> dict[tuple[str, str], Mapping[str, Any]]:
     default_by_identity: dict[tuple[str, str], Mapping[str, Any]] = {}
     for item in defaults:
-        if isinstance(item, Mapping):
-            identity = _config_list_identity(item)
-            if identity is not None:
-                default_by_identity.setdefault(identity, item)
+        if not isinstance(item, Mapping):
+            continue
+        identity = _config_list_identity(item)
+        if identity is not None:
+            default_by_identity.setdefault(identity, item)
+    return default_by_identity
+
+
+def _fill_list_item(item: dict[str, Any], default_by_identity: Mapping[tuple[str, str], Mapping[str, Any]]) -> bool:
+    identity = _config_list_identity(item)
+    if identity is None:
+        return False
+    default = default_by_identity.get(identity)
+    if default is None:
+        return False
+    return _fill_missing_defaults(default, item)
+
+
+def _fill_missing_list_defaults(defaults: list[Any], target: list[Any]) -> bool:
+    default_by_identity = _collect_default_list_entries(defaults)
     changed = False
     for item in target:
         if isinstance(item, dict):
-            identity = _config_list_identity(item)
-            default = default_by_identity.get(identity) if identity is not None else None
-            if default is not None:
-                changed = _fill_missing_defaults(default, item) or changed
+            changed = _fill_list_item(item, default_by_identity) or changed
     return changed
+
+
+def _fill_default_entry(default: Any, target: dict[str, Any], key: str) -> bool:
+    if key not in target:
+        target[key] = copy.deepcopy(default)
+        return True
+    existing = target[key]
+    if isinstance(default, Mapping) and isinstance(existing, dict):
+        return _fill_missing_defaults(default, existing)
+    if isinstance(default, list) and isinstance(existing, list):
+        return _fill_missing_list_defaults(default, existing)
+    return False
 
 
 def _fill_missing_defaults(defaults: Mapping[str, Any], target: dict[str, Any]) -> bool:
     changed = False
     for key, default in defaults.items():
-        if key not in target:
-            target[key] = copy.deepcopy(default)
-            changed = True
-            continue
-        existing = target[key]
-        if isinstance(default, Mapping) and isinstance(existing, dict):
-            changed = _fill_missing_defaults(default, existing) or changed
-        elif isinstance(default, list) and isinstance(existing, list):
-            changed = _fill_missing_list_defaults(default, existing) or changed
+        changed = _fill_default_entry(default, target, key) or changed
     return changed
 
 

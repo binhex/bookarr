@@ -89,6 +89,8 @@ class PackResult:
     destination_path: Path | None = None
     error: str | None = None
     skipped: bool = False
+    cache_hit: bool = field(default=False, compare=False, repr=False)
+    no_dcc_offer: bool = field(default=False, compare=False, repr=False)
     author: str | None = field(default=None, compare=False, repr=False)
     title: str | None = field(default=None, compare=False, repr=False)
     authors: tuple[str, ...] = field(default=(), compare=False, repr=False)
@@ -354,6 +356,7 @@ def _completed_pack_result(
         True,
         completed_path,
         skipped=True,
+        cache_hit=True,
         author=resolved_author,
         title=resolved_title,
         authors=resolved_authors,
@@ -500,6 +503,7 @@ def download_candidate(
         return completed
     preserve_completed = record.status == "completed"
     last_error = "download failed"
+    no_dcc_offer = False
     attempts_made = 0
     for attempt in range(config.retry.pack_retries + 1):
         attempts_made = attempt + 1
@@ -519,7 +523,12 @@ def download_candidate(
                 clock=clock,
                 preserve_completed=preserve_completed,
             )
-        except (NoDccOfferError, OfferFormatError) as exc:
+        except NoDccOfferError as exc:
+            last_error = str(exc)
+            no_dcc_offer = True
+            repository.mark_failed(record.id, last_error, preserve_completed=preserve_completed)
+            break
+        except OfferFormatError as exc:
             last_error = str(exc)
             repository.mark_failed(record.id, last_error, preserve_completed=preserve_completed)
             break
@@ -544,7 +553,7 @@ def download_candidate(
         candidate.request or format_pack_request(candidate.pack_number),
         last_error,
     )
-    return PackResult(False, None, last_error)
+    return PackResult(False, None, last_error, no_dcc_offer=no_dcc_offer)
 
 
 def _channel_config(config: AppConfig, network: str, channel_name: str) -> ChannelConfig | None:
@@ -922,6 +931,27 @@ def _log_private_fallback(
         )
 
 
+def _active_channel_states(
+    network: str,
+    states: dict[tuple[str, str], ChannelSearchState],
+    searched: set[tuple[str, str]],
+) -> list[ChannelSearchState]:
+    return [other for key, other in states.items() if key[0] == network and key in searched]
+
+
+def _pinned_channel_matches(active: list[ChannelSearchState], sender: str) -> list[ChannelSearchState]:
+    return [other for other in active if (other.pinned_search_bot or "").casefold() == sender]
+
+
+def _observed_channel_match(
+    active: list[ChannelSearchState],
+    state: ChannelSearchState,
+    event: IrcMessage,
+) -> ChannelSearchState | None:
+    observed = [other for other in active if other is not state and other.trusts_private_sender(event.sender)]
+    return observed[0] if len(observed) == 1 else None
+
+
 def _private_channel_target(
     config: AppConfig,
     channel_cfg: ChannelConfig,
@@ -932,15 +962,15 @@ def _private_channel_target(
 ) -> tuple[ChannelConfig, ChannelSearchState]:
     if event.target.casefold() != config.irc.nick.casefold():
         return channel_cfg, state
-    active = [other for key, other in states.items() if key[0] == channel_cfg.network and key in searched]
+    active = _active_channel_states(channel_cfg.network, states, searched)
     sender = event.sender.casefold()
-    pinned = [other for other in active if (other.pinned_search_bot or "").casefold() == sender]
+    pinned = _pinned_channel_matches(active, sender)
     if len(pinned) == 1:
         return pinned[0].channel, pinned[0]
     if not pinned:
-        observed = [other for other in active if other is not state and other.trusts_private_sender(event.sender)]
-        if len(observed) == 1:
-            return observed[0].channel, observed[0]
+        observed = _observed_channel_match(active, state, event)
+        if observed is not None:
+            return observed.channel, observed
     return channel_cfg, state
 
 
@@ -1182,10 +1212,39 @@ def _execute_groups(
     author_dir: Path | None,
     summary: RunSummary,
     owned_books: list[OwnedBook],
+    unresponsive_bots: set[tuple[str, str]],
 ) -> None:
-    """Download one candidate per group, falling back serially on failure."""
+    """Download one candidate per group, falling back serially on failure.
+
+    While an untried responsive candidate remains, bots marked unresponsive are deferred; once
+    none remains, deferred candidates are tried in original group order as a last resort. A
+    no-DCC-offer failure marks the bot unresponsive for later groups and calls; a later
+    successful request clears that mark.
+    """
     for group in groups:
-        for candidate in group.candidates:
+        remaining = list(group.candidates)
+        deferred_logged: set[int] = set()
+        while remaining:
+            candidate = next(
+                (item for item in remaining if (item.network, item.bot.casefold()) not in unresponsive_bots),
+                None,
+            )
+            if candidate is None:
+                candidate = remaining.pop(0)
+            else:
+                remaining.remove(candidate)
+                for skipped in remaining:
+                    if (
+                        id(skipped) not in deferred_logged
+                        and (skipped.network, skipped.bot.casefold()) in unresponsive_bots
+                    ):
+                        deferred_logged.add(id(skipped))
+                        logger.info(
+                            "deferring unresponsive bot {!r} on {} while responsive candidates remain",
+                            skipped.bot,
+                            skipped.network,
+                        )
+            bot_key = (candidate.network, candidate.bot.casefold())
             result = download_candidate(
                 candidate,
                 config=config,
@@ -1201,9 +1260,13 @@ def _execute_groups(
                 clock=clock,
             )
             if result.success:
+                if not result.cache_hit:
+                    unresponsive_bots.discard(bot_key)
                 _record_group_success(candidate, result, summary, owned_books)
                 break
             summary.failed_packs += 1
+            if result.no_dcc_offer:
+                unresponsive_bots.add(bot_key)
 
 
 def _record_channel_failures(config: AppConfig, irc: IrcGateway, summary: RunSummary) -> None:
@@ -1232,6 +1295,7 @@ def run_search(
     owned_books = list(scan_library(config.search.output_dir, metadata_reader=metadata_reader).books)
     pacer = RequestPacer(config.wait, clock=clock, sleeper=sleeper)
     states: dict[tuple[str, str], ChannelSearchState] = {}
+    unresponsive_bots: set[tuple[str, str]] = set()
     try:
         irc.connect_all()
         for query in queries:
@@ -1259,6 +1323,7 @@ def run_search(
                 None,
                 summary,
                 owned_books,
+                unresponsive_bots,
             )
         _record_channel_failures(config, irc, summary)
     finally:
@@ -1290,6 +1355,7 @@ def _process_backlog_author(
     states: dict[tuple[str, str], ChannelSearchState],
     summary: RunSummary,
     owned_books: list[OwnedBook],
+    unresponsive_bots: set[tuple[str, str]],
 ) -> None:
     summary.queries += 1
     query = Query("author", author)
@@ -1318,6 +1384,7 @@ def _process_backlog_author(
         author_dir,
         summary,
         owned_books,
+        unresponsive_bots,
     )
 
 
@@ -1340,6 +1407,7 @@ def run_backlog(
     ]
     pacer = RequestPacer(config.wait, clock=clock, sleeper=sleeper)
     states: dict[tuple[str, str], ChannelSearchState] = {}
+    unresponsive_bots: set[tuple[str, str]] = set()
     try:
         irc.connect_all()
         for library_path, index in indexes:
@@ -1362,6 +1430,7 @@ def run_backlog(
                     states=states,
                     summary=summary,
                     owned_books=owned_books,
+                    unresponsive_bots=unresponsive_bots,
                 )
         _record_channel_failures(config, irc, summary)
     finally:

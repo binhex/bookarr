@@ -524,21 +524,21 @@ class ChannelSearchState:
         """Return the configured or default pinned private search bot for this channel."""
         return self._pinned_search_bot()
 
+    def _sender_allowed_for_channel(self, folded: str) -> bool:
+        pinned = self._pinned_search_bot()
+        if pinned is not None:
+            return folded == pinned.casefold()
+        return not self._private_search_bots or folded in self._private_search_bots
+
     def observe_private_sender(self, sender: str, text: str, query: str) -> None:
         """Record the private search bot after its current-query notice."""
         if self._channel.search_bot or not _is_valid_bot(sender):
             return
         folded = sender.casefold()
-        pinned = self._pinned_search_bot()
-        if pinned is not None:
-            if folded != pinned.casefold():
-                return
-        elif self._private_search_bots and folded not in self._private_search_bots:
+        if not self._sender_allowed_for_channel(folded):
             return
         normalized = _normalized_notice_text(text)
-        if not _notice_mentions_query(normalized, query):
-            return
-        if not _notice_has_bot_marker(normalized):
+        if not _notice_mentions_query(normalized, query) or not _notice_has_bot_marker(normalized):
             return
         self._private_search_bots.add(folded)
 

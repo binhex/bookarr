@@ -55,7 +55,7 @@ to Bookarr.
 | Separate search/download waits (default 10s each) through one global serial request queue | One shared wait, per-channel waits, per-bot waits | This spec |
 | Config default `configs/bookarr.yaml`; precedence CLI > YAML > built-in defaults | XDG path, auto-discovery, env-only | This spec |
 | No NickServ support; configured nick only | Env password, plaintext YAML password, keyring | This spec |
-| Multi-channel race resolved as first valid candidate within title-group order with serial fallback; good-user ranking per the 2026-12-21 spec | Parallel requests to all bots, fastest search reply only, fixed channel priority | This spec |
+| Multi-channel race resolved as first valid candidate within title-group order with serial fallback, unresponsive-bot deferral/last resort, and good-user ranking per the 2026-12-21 spec | Parallel requests to all bots, fastest search reply only, fixed channel priority | This spec |
 | Search bot command configured per channel, with auto-detect fallback | Global template, always auto-detect, CLI-only pattern | This spec |
 | Downloaded file named from embedded metadata, falling back to search result | Parsed search result only, bot filename, title only | This spec |
 | 3 configurable in-run retries with exponential backoff, retried on later runs | Permanent failure after 3, one attempt per run, one attempt permanent | This spec |
@@ -208,7 +208,8 @@ Modules under `src/bookarr/`:
   whose extension is not in `download.formats`), ownership checks, pack selection (first valid
   candidate in title-group order, with good-user ranking inside each group when
   `search.prioritize_good_users` is enabled and format-list position then arrival order inside
-  each class, and serial fallback; see the 2026-12-21 good-user prioritisation spec and the 2026-12-21
+  each class, and serial fallback, with no-DCC-offer bots deferred behind untried responsive
+  candidates and tried in group order as a last resort; see the 2026-12-21 good-user prioritisation spec and the 2026-12-21
   download format filter spec), retries, download placement, run summary.
 - `scheduler.py` — APScheduler `CronTrigger.from_crontab` daemon wiring around the backlog pass.
 - `logger.py`, `utils.py` — existing template helpers, renamed.
@@ -334,8 +335,11 @@ can be unit-tested with fakes.
   pack users first, neutral next, known bad users last, and within each class by position in
   `download.formats` then arrival order; when disabled, format-list position then arrival order
   is used. Only if that request fails does it try the
-  next candidate (serial fallback). No two pack requests for the same normalized title run
-  concurrently.
+  next candidate (serial fallback). After a bot returns no DCC offer within
+  `wait.dcc_offer_seconds`, later candidates from that bot are skipped while another responsive
+  bot candidate remains for that title; if none remains, marked bots are tried in order as a last
+  resort, and a successful request clears that bot's unresponsive mark. No two pack requests for
+  the same normalized title run concurrently.
 - Default pack request message: `PRIVMSG <bot> :xdcc send #<pack>`. Live results-archive
   candidates instead send `PRIVMSG <channel> :!<bot> <filename>` to the channel and expect the
   resulting DCC book offer from that bot. DCC offers must arrive within `wait.dcc_offer_seconds`;

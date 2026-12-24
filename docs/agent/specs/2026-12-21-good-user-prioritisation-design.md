@@ -80,7 +80,9 @@ score = count(pack rows with status = 'completed')
   known bad users (score < 0). Arrival order is preserved inside each bucket.
 - Title groups keep their existing order. `_execute_groups` still stops at the first successful
   candidate in a group and falls through to the next candidate on failure, so known bad users are
-  tried only after earlier candidates fail.
+  tried only after earlier candidates fail, except that bots with a no-DCC-offer timeout are
+  deferred behind untried responsive candidates and tried in group order as a last resort (see
+  the 2026-12-19 design spec candidate-selection section).
 - When `search.prioritize_good_users` is `false`, reliability classes are not applied, but
   candidates are still ordered by format-list position then arrival order (see the download format
   filter spec).
@@ -123,7 +125,9 @@ score = count(pack rows with status = 'completed')
 3. `build_candidate_groups` filters matching unowned candidates, groups by normalized title, and
    sorts each group's candidates good -> neutral -> bad with arrival-order stability.
 4. `_execute_groups` downloads candidates in the resulting order, stopping at the first success
-   in each group.
+   in each group; bots that time out with no DCC offer are deferred behind untried responsive
+   candidates for the rest of the run and retried in group order as a last resort (see the
+   2026-12-19 design spec).
 5. Each pack attempt updates the pack row status; the next query's `user_scores()` read reflects
    those updates.
 
