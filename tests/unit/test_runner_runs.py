@@ -145,7 +145,7 @@ def test_run_search_retries_author_query_with_spaced_initials(tmp_path):
     assert ("undernet", "#Bookz", "@search t l swan") in irc.sent
     assert summary.candidates == 2
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "T L Swan" / "T L Swan - Stanton Adore.epub").is_file()
+    assert (cfg.search.output_dir / "T. L. Swan" / "T. L. Swan - Stanton Adore.epub").is_file()
 
 
 def test_run_search_falls_back_when_retry_has_no_matching_candidate(tmp_path):
@@ -365,7 +365,7 @@ def test_run_search_retries_when_full_author_match_has_disallowed_format(tmp_pat
     )
     assert ("undernet", "#Bookz", "@search t l swan") in irc.sent
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "T L Swan" / "T L Swan - Stanton Adore.epub").is_file()
+    assert (cfg.search.output_dir / "T. L. Swan" / "T. L. Swan - Stanton Adore.epub").is_file()
 
 
 def test_run_search_full_author_list_matches_comma_coauthors_without_retry(tmp_path):
@@ -400,7 +400,7 @@ def test_run_search_full_author_list_matches_comma_coauthors_without_retry(tmp_p
     )
     assert [text for _, _, text in irc.sent if text.startswith("@search")] == ["@search TL Swan and Someone Long"]
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "TL Swan" / "TL Swan - A Book.epub").is_file()
+    assert (cfg.search.output_dir / "T. L. Swan" / "T. L. Swan - A Book.epub").is_file()
 
 
 def test_run_search_owned_full_match_on_first_attempt_still_retries(tmp_path):
@@ -445,7 +445,7 @@ def test_run_search_owned_full_match_on_first_attempt_still_retries(tmp_path):
     assert ("undernet", "#Bookz", "@search t l swan") in irc.sent
     assert summary.skipped_owned == 1
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "T L Swan" / "T L Swan - Dr Stanton.epub").is_file()
+    assert (cfg.search.output_dir / "T. L. Swan" / "T. L. Swan - Dr Stanton.epub").is_file()
 
 
 def test_run_search_never_retries_title_query_with_initials_token(tmp_path):
@@ -560,7 +560,7 @@ def test_run_search_logs_disallowed_format_once_for_adopted_retry(tmp_path):
     drops = [line for line in logged if "dropping candidate with non-allowed format" in line and "Other.mobi" in line]
     assert len(drops) == 1
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "T L Swan" / "T L Swan - Stanton Adore.epub").is_file()
+    assert (cfg.search.output_dir / "T. L. Swan" / "T. L. Swan - Stanton Adore.epub").is_file()
 
 
 def test_run_search_adopted_retry_candidate_grouped_with_effective_query(tmp_path):
@@ -598,7 +598,7 @@ def test_run_search_adopted_retry_candidate_grouped_with_effective_query(tmp_pat
         sleeper=ft.sleeper,
     )
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "J R Roberts" / "J R Roberts - Target.epub").is_file()
+    assert (cfg.search.output_dir / "J. R. Roberts" / "J. R. Roberts - Target.epub").is_file()
 
 
 def test_run_search_author_query_with_and_keeps_coauthor_match(tmp_path):
@@ -1471,7 +1471,7 @@ def test_run_backlog_retries_author_query_with_spaced_initials(tmp_path):
     )
     assert [text for _, _, text in irc.sent if text.startswith("@search")] == ["@search TL Swan", "@search T L Swan"]
     assert summary.downloaded == 1
-    assert (library / "TL Swan" / "TL Swan - Stanton Adore.epub").read_bytes() == b"data"
+    assert (library / "TL Swan" / "T. L. Swan - Stanton Adore.epub").read_bytes() == b"data"
 
 
 def test_run_search_reports_failed_channels_and_unavailable_networks(tmp_path):
@@ -2108,7 +2108,7 @@ def test_run_search_reads_live_search_bot_results_archive(tmp_path, monkeypatch)
     assert seen["allow_private_hosts"] is False
     assert summary.candidates == 1 and summary.downloaded == 1
     assert ("undernet", "#Bookz", "!Bsk J K Rowling - The Ickabog.epub") in irc.sent
-    assert (cfg.search.output_dir / "J K Rowling" / "J K Rowling - The Ickabog.epub").is_file()
+    assert (cfg.search.output_dir / "J. K. Rowling" / "J. K. Rowling - The Ickabog.epub").is_file()
     assert any("search results archive" in line.lower() for line in logged)
     assert any("search bot private message" in line.lower() for line in logged)
     assert any("search command sent" in line.lower() for line in logged)
@@ -4548,7 +4548,7 @@ def test_run_search_saves_raw_archive_and_parsed_listing(tmp_path, monkeypatch):
         sleeper=ft.sleeper,
     )
     assert summary.candidates == 1 and summary.downloaded == 1
-    assert (cfg.search.output_dir / "J K Rowling" / "J K Rowling - The Ickabog.epub").is_file()
+    assert (cfg.search.output_dir / "J. K. Rowling" / "J. K. Rowling - The Ickabog.epub").is_file()
     raw = cfg.search.results_dir / "20261222T152504Z-undernet-#Bookz-SearchBot_results_for_the ickabog.txt"
     assert raw.read_bytes() == raw_text
     parsed = raw.with_suffix(".parsed.json")
@@ -5247,7 +5247,7 @@ def test_run_search_joins_multiple_creators_in_output_pattern(tmp_path):
         sleeper=ft.sleeper,
     )
     assert summary.downloaded == 1
-    assert (cfg.search.output_dir / "Author One, Author Two" / "Author One, Author Two - CoAuthored.epub").exists()
+    assert (cfg.search.output_dir / "Author One & Author Two" / "Author One & Author Two - CoAuthored.epub").exists()
 
 
 def test_run_search_escaped_pattern_skips_existing_destination(tmp_path):
@@ -5286,3 +5286,182 @@ def test_run_search_escaped_pattern_skips_existing_destination(tmp_path):
     )
     assert summary.downloaded == 0
     assert existing.read_bytes() == b"old"
+
+
+def test_run_search_canonicalises_one_word_metadata_author_from_author_query(tmp_path):
+    cfg = make_config(tmp_path)
+    old_folder = cfg.search.output_dir / "Walliams, David"
+    old_folder.mkdir(parents=True)
+    old_file = old_folder / "Walliams, David - Demon Dentist.epub"
+    old_file.write_bytes(b"old")
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search David walliams":
+            irc.events.append(
+                IrcMessage(
+                    network,
+                    "searchbot",
+                    target,
+                    "xdcc #101 David Walliams - Joe Millionnaire [FR].epub",
+                )
+            )
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    summary = run_search(
+        cfg,
+        [Query("author", "David walliams")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Walliams", "Joe Millionnaire"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    destination = cfg.search.output_dir / "David Walliams" / "David Walliams - Joe Millionnaire.epub"
+    assert summary.downloaded == 1
+    assert destination.read_bytes() == b"data"
+    assert old_file.read_bytes() == b"old"
+    assert repo.is_completed(network="undernet", channel="#Bookz", bot="searchbot", pack_number=101)
+    record = repo.get_or_create(
+        PackSpec(
+            "undernet",
+            "#Bookz",
+            "searchbot",
+            101,
+            "David Walliams - Joe Millionnaire [FR].epub",
+            "David Walliams",
+            "Joe Millionnaire [FR]",
+        )
+    )
+    assert record.author == "David Walliams"
+    assert record.destination_path == str(destination)
+
+
+def test_run_search_uses_first_matching_author_query_in_input_order(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search david walliams":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 Other Author - Other.epub"))
+        elif text == "@search David WALLIAMS":
+            irc.events.append(
+                IrcMessage(network, "searchbot", target, "xdcc #102 David Walliams - Joe Millionnaire.epub")
+            )
+        elif text == "xdcc send #102":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    summary = run_search(
+        cfg,
+        [Query("author", "david walliams"), Query("author", "David WALLIAMS")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Walliams", "Joe Millionnaire"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "David Walliams" / "David Walliams - Joe Millionnaire.epub").read_bytes() == b"data"
+    assert not (cfg.search.output_dir / "David WALLIAMS").exists()
+
+
+def test_run_backlog_keeps_one_word_metadata_author_and_canonicalises_filename(tmp_path):
+    cfg = make_config(tmp_path)
+    library = tmp_path / "lib"
+    (library / "David Walliams").mkdir(parents=True)
+    (library / "David Walliams" / "Owned.epub").write_bytes(b"corrupt")
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search David Walliams":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 David Walliams - Missing.epub"))
+        elif text == "xdcc send #101":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    def read_meta(path):
+        return ("David Walliams", "Owned") if path.name == "Owned.epub" else ("Walliams", "Missing")
+
+    summary = run_backlog(
+        cfg,
+        [library],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.downloaded == 1
+    assert (library / "David Walliams" / "Walliams - Missing.epub").read_bytes() == b"data"
+    assert not (library / "David Walliams" / "David Walliams - Missing.epub").exists()
+
+
+def test_run_search_title_matched_candidate_uses_run_author_query_fallback(tmp_path):
+    cfg = make_config(tmp_path)
+    irc = FakeIrcGateway([("undernet", "#Bookz")])
+
+    def on_send(network, target, text):
+        if text == "@search David walliams":
+            irc.events.append(IrcMessage(network, "searchbot", target, "xdcc #101 Other Author - Other.epub"))
+        elif text == "@search Joe Millionnaire":
+            irc.events.append(
+                IrcMessage(network, "searchbot", target, "xdcc #102 David Walliams - Joe Millionnaire.epub")
+            )
+        elif text == "xdcc send #102":
+            irc.events.append(IrcMessage(network, "searchbot", target, "DCC SEND raw.epub 127.0.0.1 5000 4"))
+
+    irc.script = on_send
+    repo = PackRepository(cfg.database.path)
+    ft = FakeTime()
+
+    def fake_download(offer, dest, idle):
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".part.tmp"
+        p.write_bytes(b"data")
+        return p
+
+    summary = run_search(
+        cfg,
+        [Query("author", "David walliams"), Query("title", "Joe Millionnaire")],
+        irc=irc,
+        repository=repo,
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Walliams", "Joe Millionnaire"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert summary.downloaded == 1
+    assert (cfg.search.output_dir / "David Walliams" / "David Walliams - Joe Millionnaire.epub").read_bytes() == b"data"

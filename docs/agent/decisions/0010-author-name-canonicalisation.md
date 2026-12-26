@@ -5,9 +5,11 @@ records, search-results listings and author matching on the raw author text: a `
 name is reordered to `Given Surname` with any suffix (`Jr`, `Sr`, `II`, `III`, `IV`) appended as a
 plain trailing word, whitespace is collapsed, trailing format annotations are stripped, initials
 are rendered dotted with spaces (`J. K.`), multiple creators are canonicalised individually and
-joined with ` & `, and a one-word metadata author takes the title-cased spelling of the first
-author query (input order) that matched the candidate. The existing co-author heuristic decides
-whether a comma list is separate creators or a single `Surname, Given` name. Books already
+joined with ` & `; in search mode, when the candidate matches an author query, a one-word
+resolved author takes the canonicalised spelling (all-lowercase words capitalised) of the first
+such author query (input order), while backlog leaves one-word authors unchanged. The existing
+co-author heuristic decides whether a comma list is separate creators or a single `Surname,
+Given` name. Books already
 downloaded under older non-canonical names are left in place; no migration is performed and the
 exact-destination existence check is unchanged.
 

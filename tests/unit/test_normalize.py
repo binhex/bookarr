@@ -10,6 +10,7 @@ from bookarr.normalize import (
     author_matches,
     author_matches_full,
     candidate_format,
+    canonical_author_name,
     is_normalized_match,
     normalize_text,
     sanitize_filename,
@@ -278,3 +279,102 @@ def test_sanitize_filename_strips_paths_and_unsafe_chars():
 def test_sanitize_filename_strips_leading_dots_and_spaces():
     assert sanitize_filename(".NET") == "NET"
     assert sanitize_filename("  ..hidden  ") == "hidden"
+
+
+def test_canonical_author_name_reorders_and_tidies():
+    assert canonical_author_name("Walliams, David") == "David Walliams"
+    assert canonical_author_name("David Walliams") == "David Walliams"
+    assert canonical_author_name("  David   Walliams  ") == "David Walliams"
+    assert canonical_author_name("Walliams, David (epub)") == "David Walliams"
+    assert canonical_author_name("Walliams, David [retail]") == "David Walliams"
+
+
+def test_canonical_author_name_normalises_initials_and_handles_non_initials():
+    for value in ("J.K. Rowling", "J. K. Rowling", "JK Rowling", "J K Rowling"):
+        assert canonical_author_name(value) == "J. K. Rowling"
+    assert canonical_author_name("TL Swan") == "T. L. Swan"
+    assert canonical_author_name("St. John") == "St. John"
+    assert canonical_author_name("Li Wei") == "Li Wei"
+    assert canonical_author_name("John Smith Jr.") == "John Smith Jr."
+
+
+def test_canonical_author_name_reorders_suffix_without_comma():
+    assert canonical_author_name("King, Martin Luther, Jr.") == "Martin Luther King Jr."
+    assert canonical_author_name("King, Martin Luther, Jr. (epub)") == "Martin Luther King Jr."
+    assert canonical_author_name("Smith, John, III") == "John Smith III"
+
+
+def test_canonical_author_name_splits_and_joins_coauthors():
+    assert canonical_author_name("Francesca Simon, Tony Ross") == "Francesca Simon & Tony Ross"
+    assert canonical_author_name("Francesca Simon & Tony Ross") == "Francesca Simon & Tony Ross"
+    assert canonical_author_name("Francesca Simon; Tony Ross") == "Francesca Simon & Tony Ross"
+    assert canonical_author_name("Francesca Simon and Tony Ross") == "Francesca Simon & Tony Ross"
+    assert (
+        canonical_author_name("Francesca Simon, Tony Ross; Someone Else and Fourth Writer")
+        == "Francesca Simon & Tony Ross & Someone Else & Fourth Writer"
+    )
+    assert canonical_author_name("Walliams, David, Tony Ross") == "Walliams, David, Tony Ross"
+
+
+def test_canonical_author_name_title_case_applies_only_when_requested():
+    assert canonical_author_name("david walliams", title_case=True) == "David Walliams"
+    assert canonical_author_name("de la Cruz, juan", title_case=True) == "Juan De La Cruz"
+    assert canonical_author_name("McDonald, ronald", title_case=True) == "Ronald McDonald"
+    assert canonical_author_name("josé saramago", title_case=True) == "José Saramago"
+    assert canonical_author_name("david walliams") == "david walliams"
+
+
+def test_canonical_author_name_is_idempotent():
+    values = (
+        "Walliams, David",
+        "J K Rowling",
+        "King, Martin Luther, Jr.",
+        "Francesca Simon, Tony Ross",
+        "david walliams",
+    )
+    for value in values:
+        once = canonical_author_name(value, title_case=True)
+        assert canonical_author_name(once, title_case=True) == once
+
+
+def test_canonical_author_name_ignores_blank_parts():
+    assert canonical_author_name("") == ""
+    assert canonical_author_name(",") == ""
+    assert canonical_author_name("Jr.") == "Jr."
+    assert canonical_author_name("Tony Ross & ") == "Tony Ross"
+    assert canonical_author_name(" ; ") == ""
+
+
+def test_canonical_author_name_does_not_treat_names_as_initials():
+    assert canonical_author_name("Ng, Wei") == "Wei Ng"
+    assert canonical_author_name("BEN ELTON") == "BEN ELTON"
+    assert canonical_author_name("TOM CLANCY") == "TOM CLANCY"
+    assert canonical_author_name("LI, Wei") == "Wei LI"
+    assert canonical_author_name("Ng") == "Ng"
+
+
+def test_canonical_author_name_reorders_suffix_inside_given_name():
+    assert canonical_author_name("Smith, John Jr.") == "John Smith Jr."
+
+
+def test_canonical_author_name_title_cases_after_initials_and_suffix():
+    assert canonical_author_name("jk rowling", title_case=True) == "J. K. Rowling"
+    assert canonical_author_name("tl swan", title_case=True) == "T. L. Swan"
+    assert canonical_author_name("jrr tolkien", title_case=True) == "J. R. R. Tolkien"
+    assert canonical_author_name("john smith jr.", title_case=True) == "John Smith Jr."
+    assert canonical_author_name("john smith iii", title_case=True) == "John Smith III"
+
+
+def test_canonical_author_name_normalises_initials_inside_multi_comma_names():
+    assert canonical_author_name("Smith, JK, Tony Ross") == "Smith, J. K., Tony Ross"
+
+
+def test_canonical_author_name_normalises_lowercase_dotted_single_initials():
+    assert canonical_author_name("J. k. Rowling") == "J. K. Rowling"
+    assert canonical_author_name("j. k. rowling") == "J. K. rowling"
+    assert canonical_author_name("j. k. rowling", title_case=True) == "J. K. Rowling"
+
+
+def test_canonical_author_name_title_cases_hyphen_and_apostrophe_words():
+    assert canonical_author_name("jean-paul sartre", title_case=True) == "Jean-Paul Sartre"
+    assert canonical_author_name("o'neill", title_case=True) == "O'Neill"

@@ -26,6 +26,8 @@ _SERIES_TITLE_ONLY = re.compile(r"^(?P<prefix>.+?)\s+-\s+\[[^\[\]]+\](?:\s+-\s+\
 _BY_AUTHOR = re.compile(r"^(?P<title>.+)\s+by\s+(?P<author>.+)$", re.IGNORECASE)
 _BY_AUTHOR_STOPWORDS = frozenset({"a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "from", "and", "or"})
 _AUTHOR_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
+_AUTHOR_SEPARATOR = re.compile(r"[&;]|\band\b", re.IGNORECASE)
+_DOTTED_INITIALS = re.compile(r"(?:[A-Za-z]\.)+[A-Za-z]\.?")
 
 
 def candidate_format(filename: str) -> str:
@@ -186,6 +188,117 @@ def strip_trailing_annotations(value: str) -> str:
         if match.start() == 0:
             return original
         value = value[: match.start()].rstrip()
+
+
+def _title_case_author(value: str) -> str:
+    def capitalise(match: re.Match[str]) -> str:
+        word = match.group(0)
+        return word[0].upper() + word[1:] if word.islower() else word
+
+    return re.sub(r"[^\s\-']+", capitalise, value)
+
+
+def is_initials_like(token: str, *, allow_uppercase_vowels: bool = False) -> bool:
+    """Return whether a 2-3 letter ASCII token is an initials-like name part.
+
+    Vowel-less tokens qualify when all uppercase or all lowercase, or in any case when
+    allow_uppercase_vowels preserves the documented search-retry rule; uppercase tokens with
+    vowels qualify only when allow_uppercase_vowels is set.
+    """
+    if not (token.isascii() and token.isalpha() and 2 <= len(token) <= 3):
+        return False
+    if token.casefold() == "and":
+        return False
+    if not any(vowel in token.casefold() for vowel in "aeiouy"):
+        return token.isupper() or token.islower() or allow_uppercase_vowels
+    return allow_uppercase_vowels and token.isupper()
+
+
+def _normalise_author_token(token: str) -> str:
+    if token.rstrip(".").casefold() in _AUTHOR_SUFFIXES:
+        return token
+    if len(token) == 2 and token[1] == "." and token[0].isascii() and token[0].isalpha():
+        return f"{token[0].upper()}."
+    if len(token) == 1 and token.isascii() and token.isalpha():
+        return f"{token.upper()}."
+    if _DOTTED_INITIALS.fullmatch(token) or is_initials_like(token):
+        return " ".join(f"{char.upper()}." for char in token.replace(".", ""))
+    return token
+
+
+def _normalise_author_initials(value: str) -> str:
+    return " ".join(_normalise_author_token(token) for token in value.split())
+
+
+def _pop_trailing_suffix(segments: list[str]) -> str:
+    if not segments:
+        return ""
+    words = segments[-1].split()
+    if len(words) == 1 and len(segments) == 1:
+        return ""
+    if words[-1].rstrip(".").casefold() not in _AUTHOR_SUFFIXES:
+        return ""
+    suffix = words.pop()
+    if words:
+        segments[-1] = " ".join(words)
+    else:
+        segments.pop()
+    return suffix
+
+
+def _split_comma_name(name: str) -> tuple[list[str], str]:
+    segments = [segment.strip() for segment in name.split(",") if segment.strip()]
+    return segments, _pop_trailing_suffix(segments)
+
+
+def _reorder_name(segments: list[str]) -> str:
+    if len(segments) == 2:
+        return f"{segments[1]} {segments[0]}"
+    if len(segments) == 1:
+        return segments[0]
+    return ", ".join(segments)
+
+
+def _canonical_name_part(value: str, *, title_case: bool) -> str:
+    part = _normalise_author_initials(value)
+    return _title_case_author(part) if title_case else part
+
+
+def _title_case_suffix(suffix: str) -> str:
+    if suffix.rstrip(".").casefold() in {"ii", "iii", "iv"}:
+        return suffix.upper()
+    return _title_case_author(suffix)
+
+
+def _canonical_single_name(name: str, *, title_case: bool) -> str:
+    cleaned = strip_trailing_annotations(" ".join(name.split())).strip()
+    segments, suffix = _split_comma_name(cleaned)
+    parts = [_canonical_name_part(segment, title_case=title_case) for segment in segments]
+    core = _reorder_name(parts)
+    if title_case and suffix:
+        suffix = _title_case_suffix(suffix)
+    return f"{core} {suffix}" if suffix else core
+
+
+def _split_author_names(value: str) -> list[str]:
+    names: list[str] = []
+    for raw_part in _AUTHOR_SEPARATOR.split(value):
+        part = strip_trailing_annotations(" ".join(raw_part.split())).strip()
+        if not part:
+            continue
+        names.extend(_comma_coauthor_names(part) or [part])
+    return names
+
+
+def canonical_author_name(value: str, *, title_case: bool = False) -> str:
+    """Return the Canonical author name used for download destination %a tokens.
+
+    Reorders `Surname, Given` to `Given Surname`, tidies whitespace and trailing format annotations,
+    renders initials as `J. K.`, keeps suffixes without a comma, and joins co-authors with ` & `.
+    Metadata casing is preserved unless title_case is requested for a query-sourced name.
+    """
+    names = _split_author_names(value)
+    return " & ".join(_canonical_single_name(name, title_case=title_case) for name in names)
 
 
 def _clean_filename_parts(author: str | None, title: str) -> tuple[str | None, str]:

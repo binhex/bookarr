@@ -83,7 +83,7 @@ Defaults:
 - License: GPL-3.0-only (see `LICENSE`).
 - Supported e-book extensions: `.epub`, `.mobi`, `.azw`, `.azw3`, `.pdf`.
 - Download formats: only candidates whose extension is in `download.formats` are downloaded, with no fallback to another format; the default is `epub` only.
-- Download path layout: with the default `search.output_pattern` (`%a/%a - %t.%e`), search downloads use the nested layout `downloads/<Author>/<Author> - <Title>.<ext>`, while backlog mode applies the pattern's final `/`-separated segment inside each library's author folder.
+- Download path layout: with the default `search.output_pattern` (`%a/%a - %t.%e`), search downloads use the nested layout `downloads/<Author>/<Author> - <Title>.<ext>`, while backlog mode applies the pattern's final `/`-separated segment inside each library's author folder. The `%a` token expands to the Canonical author name: `Surname, Given` is reordered to `Given Surname`, whitespace and trailing format annotations are tidied, initials render as `J. K.`, multiple creators are joined with ` & `, metadata casing is kept, and in search mode a one-word resolved author takes the canonicalised spelling of the first matching author query (its all-lowercase words capitalised); existing downloaded files and folders are not renamed.
 - Search results storage: downloaded search results archives are saved under `searches` with a parsed
   `.parsed.json` candidate listing beside each archive; save failures log a warning and never stop a search.
 

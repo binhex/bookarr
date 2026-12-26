@@ -28,6 +28,7 @@ from bookarr.normalize import (
     SUPPORTED_EXTENSIONS,
     author_matches_full,
     candidate_format,
+    canonical_author_name,
     normalize_text,
     sanitize_filename,
 )
@@ -226,6 +227,24 @@ def _placement_metadata(metadata_reader: MetadataReader, temp: Path) -> tuple[tu
     return authors, meta_author or None, meta_title or None
 
 
+def _destination_author(
+    metadata_authors: tuple[str, ...],
+    candidate: Candidate,
+    author_queries: Sequence[str],
+) -> str | None:
+    canonical = " & ".join(
+        filter(None, map(canonical_author_name, _resolved_authors(metadata_authors, candidate.author)))
+    )
+    if not canonical:
+        return None
+    if " " in canonical:
+        return canonical
+    for value in author_queries:
+        if candidate_matches_query(candidate, Query("author", value)):
+            return canonical_author_name(value, title_case=True) or canonical
+    return canonical
+
+
 def _keep_existing_destination(
     candidate: Candidate,
     destination: Path,
@@ -276,15 +295,17 @@ def _place_download(
     mode: Literal["search", "backlog"],
     author_dir: Path | None,
     output_pattern: str,
+    author_queries: Sequence[str] = (),
 ) -> tuple[Path, bool, str | None, str, tuple[str, ...]]:
     metadata_authors, meta_author, meta_title = _placement_metadata(metadata_reader, temp)
     author = meta_author or candidate.author
     title = meta_title or candidate.title
     authors = metadata_authors or ((author,) if author else ())
     extension = _safe_extension(offer.filename, candidate.filename)
+    destination_author = _destination_author(metadata_authors, candidate, author_queries)
     destination = resolve_destination(
         mode=mode,
-        author=author,
+        author=destination_author,
         title=title,
         extension=extension,
         output_dir=destination_dir,
@@ -396,6 +417,7 @@ def _attempt_pack(
     downloader: Downloader | None,
     metadata_reader: MetadataReader,
     clock: Callable[[], float],
+    author_queries: Sequence[str] = (),
     preserve_completed: bool = False,
 ) -> PackResult:
     pacer.acquire(RequestClass.DOWNLOAD)
@@ -427,6 +449,7 @@ def _attempt_pack(
             mode,
             author_dir,
             output_pattern=config.search.output_pattern,
+            author_queries=author_queries,
         )
         repository.mark_completed(
             record.id,
@@ -477,6 +500,7 @@ def download_candidate(
     metadata_reader: MetadataReader = read_metadata,
     sleeper: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    author_queries: Sequence[str] = (),
 ) -> PackResult:
     """Request, download and place one candidate pack, retrying failures with backoff except missing DCC offers.
 
@@ -485,7 +509,8 @@ def download_candidate(
     are skipped only when their recorded destination
     exists under the current target root and their recorded filename matches the candidate, so each
     library path keeps independent owned books. A failed filename-changed replacement preserves the
-    previous completed row.
+    previous completed row. Destination authors are canonicalised; a one-word canonical author
+    whose candidate matches a value in ``author_queries`` takes that query's title-cased spelling.
     """
     record = repository.get_or_create(
         PackSpec(
@@ -521,6 +546,7 @@ def download_candidate(
                 downloader=downloader,
                 metadata_reader=metadata_reader,
                 clock=clock,
+                author_queries=author_queries,
                 preserve_completed=preserve_completed,
             )
         except NoDccOfferError as exc:
@@ -1197,6 +1223,46 @@ def _record_group_success(
     )
 
 
+def _next_responsive_index(
+    remaining: Sequence[Candidate],
+    unresponsive_bots: set[tuple[str, str]],
+) -> int | None:
+    for index, item in enumerate(remaining):
+        if (item.network, item.bot.casefold()) not in unresponsive_bots:
+            return index
+    return None
+
+
+def _log_deferred_unresponsive(
+    remaining: Sequence[Candidate],
+    unresponsive_bots: set[tuple[str, str]],
+    deferred_logged: set[int],
+) -> None:
+    for skipped in remaining:
+        bot_key = (skipped.network, skipped.bot.casefold())
+        if id(skipped) in deferred_logged or bot_key not in unresponsive_bots:
+            continue
+        deferred_logged.add(id(skipped))
+        logger.info(
+            "deferring unresponsive bot {!r} on {} while responsive candidates remain",
+            skipped.bot,
+            skipped.network,
+        )
+
+
+def _take_next_candidate(
+    remaining: list[Candidate],
+    unresponsive_bots: set[tuple[str, str]],
+    deferred_logged: set[int],
+) -> Candidate:
+    index = _next_responsive_index(remaining, unresponsive_bots)
+    if index is None:
+        return remaining.pop(0)
+    candidate = remaining.pop(index)
+    _log_deferred_unresponsive(remaining, unresponsive_bots, deferred_logged)
+    return candidate
+
+
 def _execute_groups(
     config: AppConfig,
     groups: Sequence[CandidateGroup],
@@ -1213,37 +1279,21 @@ def _execute_groups(
     summary: RunSummary,
     owned_books: list[OwnedBook],
     unresponsive_bots: set[tuple[str, str]],
+    author_queries: Sequence[str] = (),
 ) -> None:
     """Download one candidate per group, falling back serially on failure.
 
     While an untried responsive candidate remains, bots marked unresponsive are deferred; once
     none remains, deferred candidates are tried in original group order as a last resort. A
     no-DCC-offer failure marks the bot unresponsive for later groups and calls; a later
-    successful request clears that mark.
+    successful request clears that mark. ``author_queries`` is forwarded to
+    ``download_candidate`` for destination author title-casing.
     """
     for group in groups:
         remaining = list(group.candidates)
         deferred_logged: set[int] = set()
         while remaining:
-            candidate = next(
-                (item for item in remaining if (item.network, item.bot.casefold()) not in unresponsive_bots),
-                None,
-            )
-            if candidate is None:
-                candidate = remaining.pop(0)
-            else:
-                remaining.remove(candidate)
-                for skipped in remaining:
-                    if (
-                        id(skipped) not in deferred_logged
-                        and (skipped.network, skipped.bot.casefold()) in unresponsive_bots
-                    ):
-                        deferred_logged.add(id(skipped))
-                        logger.info(
-                            "deferring unresponsive bot {!r} on {} while responsive candidates remain",
-                            skipped.bot,
-                            skipped.network,
-                        )
+            candidate = _take_next_candidate(remaining, unresponsive_bots, deferred_logged)
             bot_key = (candidate.network, candidate.bot.casefold())
             result = download_candidate(
                 candidate,
@@ -1258,6 +1308,7 @@ def _execute_groups(
                 metadata_reader=metadata_reader,
                 sleeper=sleeper,
                 clock=clock,
+                author_queries=author_queries,
             )
             if result.success:
                 if not result.cache_hit:
@@ -1296,6 +1347,7 @@ def run_search(
     pacer = RequestPacer(config.wait, clock=clock, sleeper=sleeper)
     states: dict[tuple[str, str], ChannelSearchState] = {}
     unresponsive_bots: set[tuple[str, str]] = set()
+    author_queries = tuple(query.value for query in queries if query.kind == "author")
     try:
         irc.connect_all()
         for query in queries:
@@ -1324,6 +1376,7 @@ def run_search(
                 summary,
                 owned_books,
                 unresponsive_bots,
+                author_queries=author_queries,
             )
         _record_channel_failures(config, irc, summary)
     finally:

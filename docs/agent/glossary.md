@@ -139,7 +139,8 @@ _Avoid_: output format, filename format, naming template
 **Canonical author name**:
 The `<firstname> <surname>` form of an author used in download destinations. A `Surname, Given`
 name is reordered to `Given Surname` with any suffix last, whitespace and trailing annotations
-are tidied, initials render as `J. K.`, multiple creators are joined with ` & `, and a one-word
-author takes the title-cased spelling of the first matching author query; stored records,
-listings and matching keep the raw author text.
+are tidied, initials render as `J. K.`, multiple creators are joined with ` & `; in search mode,
+when the candidate matches an author query, a one-word author takes that query's canonicalised
+spelling (its all-lowercase words capitalised), while backlog leaves it unchanged; stored
+records, listings and matching keep the raw author text.
 _Avoid_: normalized author, display author, author alias

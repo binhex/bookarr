@@ -1986,3 +1986,265 @@ def test_download_candidate_offer_format_error_preserves_completed_record(tmp_pa
     assert stored.filename == "Other.epub"
     assert stored.destination_path == str(done)
     assert len(irc.sent) == 1 and ft.sleeps == []
+
+
+def test_download_candidate_canonicalises_metadata_author_in_destination(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Walliams, David", "Demon Dentist"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.destination_path == (
+        tmp_path / "downloads" / "David Walliams" / "David Walliams - Demon Dentist.epub"
+    )
+    assert result.author == "Walliams, David"
+
+
+def test_download_candidate_canonicalises_candidate_author_fallback(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(filename="CoAuthored.epub", author="Francesca Simon, Tony Ross", title="CoAuthored"),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: (None, None),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.destination_path == (
+        tmp_path / "downloads" / "Francesca Simon & Tony Ross" / "Francesca Simon & Tony Ross - CoAuthored.epub"
+    )
+    assert result.author == "Francesca Simon, Tony Ross"
+
+
+def test_download_candidate_one_word_metadata_author_uses_matching_query(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(
+            filename="David Walliams - Joe Millionnaire [FR].epub",
+            author="David Walliams",
+            title="Joe Millionnaire [FR]",
+        ),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Walliams", "Joe Millionnaire"),
+        author_queries=("David walliams",),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.destination_path == (
+        tmp_path / "downloads" / "David Walliams" / "David Walliams - Joe Millionnaire.epub"
+    )
+    assert result.author == "Walliams"
+
+
+def test_download_candidate_one_word_author_stays_without_matching_query(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    cases = [
+        (
+            candidate(pack_number=101, filename="David Walliams - One.epub", author="David Walliams", title="One"),
+            ("Walliams", "One"),
+            ("Someone Else",),
+            "One",
+        ),
+        (
+            candidate(pack_number=102, filename="Walliams - Two.epub", author="Walliams", title="Two"),
+            (None, None),
+            ("David walliams",),
+            "Two",
+        ),
+        (
+            candidate(pack_number=103, filename="Walliams - Three.epub", author=None, title="Three"),
+            ("Walliams", "Three"),
+            ("David walliams",),
+            "Three",
+        ),
+    ]
+    for cand, meta, queries, title in cases:
+
+        def read_meta(path, result=meta):
+            return result
+
+        result = download_candidate(
+            cand,
+            config=cfg,
+            irc=irc,
+            repository=repo,
+            pacer=pacer,
+            destination_dir=tmp_path / "downloads",
+            mode="search",
+            downloader=fake_download,
+            metadata_reader=read_meta,
+            author_queries=queries,
+            clock=ft.clock,
+            sleeper=ft.sleeper,
+        )
+        assert result.destination_path == (tmp_path / "downloads" / "Walliams" / f"Walliams - {title}.epub")
+
+
+def test_download_candidate_missing_author_keeps_unknown_author(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    result = download_candidate(
+        candidate(filename="No Author.epub", author=None, title="Title"),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: (None, None),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.destination_path == (tmp_path / "downloads" / "Unknown Author" / "Unknown Author - Title.epub")
+
+
+def test_download_candidate_preserves_old_and_existing_canonical_destinations(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    dest_dir = tmp_path / "downloads"
+    old = dest_dir / "Walliams, David" / "Walliams, David - Demon Dentist.epub"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"old")
+    canonical = dest_dir / "David Walliams" / "David Walliams - Demon Dentist.epub"
+
+    def fake_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    first = download_candidate(
+        candidate(pack_number=101),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=dest_dir,
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Walliams, David", "Demon Dentist"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    second = download_candidate(
+        candidate(pack_number=102),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=dest_dir,
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=lambda p: ("Walliams, David", "Demon Dentist"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert first.destination_path == canonical and canonical.read_bytes() == b"data"
+    assert old.read_bytes() == b"old"
+    assert second.success and second.skipped and canonical.read_bytes() == b"data"
+
+
+def test_download_candidate_canonicalises_each_metadata_creator(tmp_path, monkeypatch):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def fake_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        p = dest / ".tmp.part"
+        p.write_bytes(b"data")
+        return p
+
+    monkeypatch.setattr(
+        "bookarr.runner.read_metadata_creators",
+        lambda p: (("Walliams, David", "Tony Ross"), "Title"),
+    )
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="search",
+        downloader=fake_download,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.destination_path == (
+        tmp_path / "downloads" / "David Walliams & Tony Ross" / "David Walliams & Tony Ross - Title.epub"
+    )
+    assert result.author == "Walliams, David, Tony Ross"

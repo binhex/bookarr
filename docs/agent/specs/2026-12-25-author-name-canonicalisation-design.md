@@ -1,7 +1,7 @@
 # Bookarr Author Name Canonicalisation Design
 
 Date: 2026-12-25
-Status: Draft for user review
+Status: Implemented
 Related: [glossary](../glossary.md),
 [author name canonicalisation ADR](../decisions/0010-author-name-canonicalisation.md),
 [download path pattern spec](2026-12-23-download-path-pattern-design.md),
@@ -98,18 +98,20 @@ To build the Canonical author name:
 2. For each individual name:
    - Trim and collapse runs of whitespace to single spaces and strip trailing format annotations
      with the existing `strip_trailing_annotations` rules (for example `(epub)`, `[retail]`).
-   - Detect a trailing suffix segment among `Jr`, `Sr`, `II`, `III`, `IV` (case-insensitive,
-     optional trailing period) after comma splitting; remove it and keep it to append at the end.
+   - Detect a trailing suffix among `Jr`, `Sr`, `II`, `III`, `IV` (case-insensitive, optional
+     trailing period) either as the final comma segment or as the final word of the last segment;
+     remove it and keep it to append at the end.
    - After suffix removal, if the name has exactly one comma with non-empty `Surname, Given`
      parts, reorder it to `Given Surname`. If it has more comma segments that are not co-authors,
      leave the name in its tidied source order. A name with no comma keeps its order.
    - Normalise initials: a token made only of ASCII letters and periods that is an initials token
-     (single letter with or without a period, a 2-3 letter uppercase/vowel-less token using the
-     existing `_is_initials_like` rule, or dotted runs such as `J.K.`) becomes one single capital
-     letter with a period per letter, separated by single spaces. So `J.K. Rowling`,
-     `J. K. Rowling`, `JK Rowling` and `J K Rowling` all become `J. K. Rowling`. Extracted
-     suffixes (`II`, `III`, `IV`) are excluded from initials normalisation. Ordinary words keep
-     their original casing.
+     (single letter with or without a period, a 2-3 letter ASCII token that is all uppercase or
+     all lowercase and vowel-less using the shared `is_initials_like` rule, or dotted runs such as
+     `J.K.`) becomes one single capital letter with a period per letter, separated by single
+     spaces. So `J.K. Rowling`, `J. K. Rowling`, `JK Rowling` and `J K Rowling` all become
+     `J. K. Rowling`; title-case short names such as `Ng` and vowel-containing all-caps names such
+     as `BEN`, `TOM` and `LI` are not initials. Extracted suffixes (`II`, `III`, `IV`) are excluded
+     from initials normalisation. Ordinary words keep their original casing.
    - Append the extracted suffix after the name with a single space and no comma, retaining its
      written period (`Jr.`).
 3. Join all canonicalised individual names with ` & `.
@@ -171,7 +173,10 @@ Search folders and filenames therefore use the canonical author, for example:
 
 - `src/bookarr/normalize.py`: add a public `canonical_author_name(value: str, *, title_case: bool = False) -> str`
   (with docstring and type hints) that splits, reorders, tidies, normalises initials and joins with
-  ` & `; reuse the existing co-author heuristic, suffix set and `strip_trailing_annotations`.
+  ` & `; reuse the existing co-author heuristic, suffix set and `strip_trailing_annotations`; add a
+  shared public `is_initials_like(token: str, *, allow_uppercase_vowels: bool = False) -> bool`
+  used by canonicalisation (strict default) and `search.author_query_variant`
+  (`allow_uppercase_vowels=True` preserves its documented all-uppercase-or-vowel-less retry rule).
 - `src/bookarr/runner.py`:
   - add a small helper that turns `metadata_authors` (or the fallback author), the candidate and
     the run's author queries into the destination author value using `canonical_author_name`;
@@ -201,18 +206,21 @@ Unit tests under `tests/unit/`, pytest `unit` marker, `uv run` commands, 95% cov
   mixed-case words; idempotence.
 - `test_runner_download.py`: placement with metadata author `Walliams, David` writes
   `David Walliams/David Walliams - <Title>.<ext>` while `PackResult.author` stays
-  `Walliams, David`; multiple metadata creators join with ` & `; candidate-author fallback is
-  canonicalised; one-word metadata author with matching author query uses title-cased query
-  spelling; one-word author without a matching query, in backlog mode, or with a single-word
-  candidate author that does not match the query stays unchanged; missing metadata author keeps
+  `Walliams, David`; multiple metadata creators are canonicalised individually and join with
+  ` & `; candidate-author fallback is canonicalised; one-word metadata author with matching author
+  query uses title-cased query spelling; one-word author without a matching query or with a
+  single-word candidate author that does not match the query stays unchanged; missing metadata
+  author keeps
   `Unknown Author`; existing canonical destination is kept; an old non-canonical file does not
   block the canonical destination; direct `resolve_destination`/`expand_output_pattern` behaviour
   is unchanged.
 - `test_runner_runs.py`: search run from the reported data (candidate
   `David Walliams - Joe Millionnaire [FR].epub`, metadata author `Walliams`, query
   `David walliams`) creates `downloads/David Walliams/David Walliams - ...epub` while the pack
-  record and parsed listing keep `Walliams`; first matching query in input order wins when two
-  author queries match; retry spaced-initials run still canonicalises; backlog run writes the
+  record keeps the raw candidate author `David Walliams` and parsed-listing assertions elsewhere
+  keep raw candidate authors such as `J K Rowling`; first matching query in input order wins when two
+  author queries match; retry spaced-initials run still canonicalises; a title-matched candidate
+  uses the run-level author query list for one-word replacement; backlog run writes the
   canonical author into the filename inside the existing author folder and does not replace a
   one-word metadata author from the backlog author query; existing old folders are not renamed.
 - `test_config.py`: no behaviour change expected; existing path-pattern tests remain green.

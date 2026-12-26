@@ -1146,3 +1146,8 @@ def test_build_candidate_groups_allowed_formats_handles_case_and_duplicates():
         Query("title", "Title"), [mobi, epub], [], allowed_formats=(".epub", ".mobi", ".EPUB")
     )
     assert [c.bot for c in groups[0].candidates] == ["bot2", "bot1"]
+
+
+def test_author_query_variant_handles_mixed_case_vowel_less_tokens():
+    assert author_query_variant("Tl Swan") == "T l Swan"
+    assert author_query_variant("Jk Rowling") == "J k Rowling"

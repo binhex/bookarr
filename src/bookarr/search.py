@@ -14,6 +14,7 @@ from bookarr.library import is_owned
 from bookarr.normalize import (
     author_matches,
     candidate_format,
+    is_initials_like,
     normalize_text,
     split_filename_stem,
     strip_supported_extension,
@@ -216,24 +217,12 @@ def candidate_matches_query(candidate: Candidate, query: Query) -> bool:
     return normalize_text(candidate.title) == normalize_text(query.value)
 
 
-def _is_initials_like(token: str, folded: str) -> bool:
-    if not token.isascii():
-        return False
-    if not token.isalpha():
-        return False
-    if not 2 <= len(token) <= 3:
-        return False
-    if folded == "and":
-        return False
-    return token.isupper() or not any(vowel in folded for vowel in "aeiouy")
-
-
 def author_query_variant(value: str) -> str | None:
     """Return an author query with initials-like short ASCII tokens split, or None."""
     parts: list[str] = []
     changed = False
     for token in value.split():
-        if _is_initials_like(token, token.casefold()):
+        if is_initials_like(token, allow_uppercase_vowels=True):
             parts.extend(token)
             changed = True
         else:
