@@ -26,6 +26,7 @@ from bookarr.events import IrcMessage
 from bookarr.library import OwnedBook, is_owned, read_metadata, read_metadata_creators, scan_library
 from bookarr.normalize import (
     SUPPORTED_EXTENSIONS,
+    author_matches,
     author_matches_full,
     candidate_format,
     canonical_author_name,
@@ -91,6 +92,7 @@ class PackResult:
     error: str | None = None
     skipped: bool = False
     cache_hit: bool = field(default=False, compare=False, repr=False)
+    preflight_skip: bool = field(default=False, compare=False, repr=False)
     no_dcc_offer: bool = field(default=False, compare=False, repr=False)
     author: str | None = field(default=None, compare=False, repr=False)
     title: str | None = field(default=None, compare=False, repr=False)
@@ -248,12 +250,16 @@ def _destination_author(
 def _keep_existing_destination(
     candidate: Candidate,
     destination: Path,
-    temp: Path,
+    temp: Path | None,
     metadata_reader: MetadataReader,
+    existing_metadata: tuple[tuple[str, ...], str | None, str | None] | None = None,
 ) -> tuple[Path, bool, str | None, str, tuple[str, ...]]:
     logger.info("destination {} already exists; keeping existing file", destination)
-    temp.unlink(missing_ok=True)
-    existing_authors, existing_author, existing_title = _placement_metadata(metadata_reader, destination)
+    if temp is not None:
+        temp.unlink(missing_ok=True)
+    existing_authors, existing_author, existing_title = (
+        existing_metadata if existing_metadata is not None else _placement_metadata(metadata_reader, destination)
+    )
     resolved_author = existing_author or candidate.author
     resolved_title = existing_title or candidate.title
     resolved_authors = existing_authors or ((resolved_author,) if resolved_author else ())
@@ -486,6 +492,72 @@ def _record_attempt_failure(
     return last_error
 
 
+def _candidate_destination(
+    candidate: Candidate,
+    config: AppConfig,
+    destination_dir: Path,
+    mode: Literal["search", "backlog"],
+    author_dir: Path | None,
+    author_queries: Sequence[str],
+) -> Path:
+    return resolve_destination(
+        mode=mode,
+        author=_destination_author((), candidate, author_queries),
+        title=candidate.title,
+        extension=_safe_extension(candidate.filename),
+        output_dir=destination_dir,
+        output_pattern=config.search.output_pattern,
+        author_dir=author_dir,
+    )
+
+
+def _existing_file_matches_candidate(
+    candidate: Candidate,
+    existing_authors: tuple[str, ...],
+    existing_author: str | None,
+    existing_title: str | None,
+) -> bool:
+    if existing_title is None or normalize_text(existing_title) != normalize_text(candidate.title):
+        return False
+    if candidate.author is None:
+        return existing_author is None
+    authors = existing_authors or ((existing_author,) if existing_author else ())
+    return any(author_matches(author, candidate.author) for author in authors)
+
+
+def _pre_request_existing_destination(
+    candidate: Candidate,
+    *,
+    config: AppConfig,
+    destination_dir: Path,
+    mode: Literal["search", "backlog"],
+    author_dir: Path | None,
+    metadata_reader: MetadataReader,
+    author_queries: Sequence[str],
+) -> PackResult | None:
+    if mode == "backlog" and author_dir is None:
+        return None
+    predicted_destination = _candidate_destination(candidate, config, destination_dir, mode, author_dir, author_queries)
+    if not predicted_destination.resolve(strict=False).is_file():
+        return None
+    existing_metadata = _placement_metadata(metadata_reader, predicted_destination)
+    existing_authors, existing_author, existing_title = existing_metadata
+    if not _existing_file_matches_candidate(candidate, existing_authors, existing_author, existing_title):
+        return None
+    destination, kept_existing, resolved_author, resolved_title, resolved_authors = _keep_existing_destination(
+        candidate, predicted_destination, None, metadata_reader, existing_metadata=existing_metadata
+    )
+    return PackResult(
+        True,
+        destination,
+        skipped=kept_existing,
+        preflight_skip=True,
+        author=resolved_author,
+        title=resolved_title,
+        authors=resolved_authors,
+    )
+
+
 def download_candidate(
     candidate: Candidate,
     *,
@@ -502,16 +574,35 @@ def download_candidate(
     clock: Callable[[], float] = time.monotonic,
     author_queries: Sequence[str] = (),
 ) -> PackResult:
-    """Request, download and place one candidate pack, retrying failures with backoff except missing DCC offers.
+    """Request, download and place one candidate pack, retrying failures with backoff except missing DCC offers
+    and disallowed offer formats.
 
-    Missing DCC offers and DCC offers whose filename carries an extension-shaped suffix that is not
-    an allowed download format are not retried; other failures retry with backoff. Completed records
-    are skipped only when their recorded destination
-    exists under the current target root and their recorded filename matches the candidate, so each
-    library path keeps independent owned books. A failed filename-changed replacement preserves the
-    previous completed row. Destination authors are canonicalised; a one-word canonical author
-    whose candidate matches a value in ``author_queries`` takes that query's title-cased spelling.
+    A candidate whose candidate-derived destination is an existing file whose metadata matches the
+    candidate's normalized title/author is skipped before any request is sent, keeping the existing
+    file without recording download credit. Pre-request check failures log a warning and fall through.
+    Missing DCC offers and DCC offers whose filename carries an extension-shaped suffix that is not an
+    allowed download format are not retried; other failures retry with backoff. Completed-record cache
+    hits occur only when their recorded destination exists under the current target root and their
+    recorded filename matches the candidate, so each library path keeps independent owned books. A
+    failed filename-changed replacement preserves the previous completed row. Destination authors are
+    canonicalised; a one-word canonical author whose candidate matches a value in ``author_queries``
+    takes that query's title-cased spelling.
     """
+    try:
+        existing_destination = _pre_request_existing_destination(
+            candidate,
+            config=config,
+            destination_dir=destination_dir,
+            mode=mode,
+            author_dir=author_dir,
+            metadata_reader=metadata_reader,
+            author_queries=author_queries,
+        )
+    except Exception as exc:
+        logger.warning("pre-request destination check failed, continuing with download: {}", exc)
+        existing_destination = None
+    if existing_destination is not None:
+        return existing_destination
     record = repository.get_or_create(
         PackSpec(
             candidate.network,
@@ -1286,8 +1377,8 @@ def _execute_groups(
     While an untried responsive candidate remains, bots marked unresponsive are deferred; once
     none remains, deferred candidates are tried in original group order as a last resort. A
     no-DCC-offer failure marks the bot unresponsive for later groups and calls; a later
-    successful request clears that mark. ``author_queries`` is forwarded to
-    ``download_candidate`` for destination author title-casing.
+    successful result that is neither a cache hit nor a preflight skip clears that mark.
+    ``author_queries`` is forwarded to ``download_candidate`` for destination author title-casing.
     """
     for group in groups:
         remaining = list(group.candidates)
@@ -1311,7 +1402,7 @@ def _execute_groups(
                 author_queries=author_queries,
             )
             if result.success:
-                if not result.cache_hit:
+                if not result.cache_hit and not result.preflight_skip:
                     unresponsive_bots.discard(bot_key)
                 _record_group_success(candidate, result, summary, owned_books)
                 break

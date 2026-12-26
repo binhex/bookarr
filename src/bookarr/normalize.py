@@ -198,6 +198,14 @@ def _title_case_author(value: str) -> str:
     return re.sub(r"[^\s\-']+", capitalise, value)
 
 
+def _is_short_ascii_alpha(token: str) -> bool:
+    return token.isascii() and token.isalpha() and 2 <= len(token) <= 3
+
+
+def _has_no_vowels(token: str) -> bool:
+    return not any(vowel in token.casefold() for vowel in "aeiouy")
+
+
 def is_initials_like(token: str, *, allow_uppercase_vowels: bool = False) -> bool:
     """Return whether a 2-3 letter ASCII token is an initials-like name part.
 
@@ -205,24 +213,36 @@ def is_initials_like(token: str, *, allow_uppercase_vowels: bool = False) -> boo
     allow_uppercase_vowels preserves the documented search-retry rule; uppercase tokens with
     vowels qualify only when allow_uppercase_vowels is set.
     """
-    if not (token.isascii() and token.isalpha() and 2 <= len(token) <= 3):
+    if not _is_short_ascii_alpha(token):
         return False
     if token.casefold() == "and":
         return False
-    if not any(vowel in token.casefold() for vowel in "aeiouy"):
+    if _has_no_vowels(token):
         return token.isupper() or token.islower() or allow_uppercase_vowels
     return allow_uppercase_vowels and token.isupper()
+
+
+def _is_dotted_single_initial(token: str) -> bool:
+    return len(token) == 2 and token[1] == "." and token[0].isascii() and token[0].isalpha()
+
+
+def _is_single_letter(token: str) -> bool:
+    return len(token) == 1 and token.isascii() and token.isalpha()
+
+
+def _expand_initials(token: str) -> str:
+    return " ".join(f"{char.upper()}." for char in token.replace(".", ""))
 
 
 def _normalise_author_token(token: str) -> str:
     if token.rstrip(".").casefold() in _AUTHOR_SUFFIXES:
         return token
-    if len(token) == 2 and token[1] == "." and token[0].isascii() and token[0].isalpha():
+    if _is_dotted_single_initial(token):
         return f"{token[0].upper()}."
-    if len(token) == 1 and token.isascii() and token.isalpha():
+    if _is_single_letter(token):
         return f"{token.upper()}."
     if _DOTTED_INITIALS.fullmatch(token) or is_initials_like(token):
-        return " ".join(f"{char.upper()}." for char in token.replace(".", ""))
+        return _expand_initials(token)
     return token
 
 

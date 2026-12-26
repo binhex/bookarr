@@ -1168,7 +1168,7 @@ def test_download_candidate_keeps_existing_destination_with_parent_segment(tmp_p
         return path
 
     result = download_candidate(
-        candidate(),
+        candidate(author="Other"),
         config=cfg,
         irc=irc,
         repository=repo,
@@ -1180,7 +1180,8 @@ def test_download_candidate_keeps_existing_destination_with_parent_segment(tmp_p
         clock=ft.clock,
         sleeper=ft.sleeper,
     )
-    assert result.success and result.skipped
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+    assert result.success and result.skipped and not result.preflight_skip
     assert existing.read_bytes() == b"old"
 
 
@@ -2248,3 +2249,514 @@ def test_download_candidate_canonicalises_each_metadata_creator(tmp_path, monkey
         tmp_path / "downloads" / "David Walliams & Tony Ross" / "David Walliams & Tony Ross - Title.epub"
     )
     assert result.author == "Walliams, David, Tony Ross"
+
+
+def test_download_candidate_skips_request_when_existing_candidate_destination(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    downloads = tmp_path / "downloads"
+    existing = downloads / "David Walliams" / "David Walliams - Demon Dentist.epub"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+    calls: list[str] = []
+    metadata_reads: list[Path] = []
+
+    def recording_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        calls.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    def read_meta(path: Path) -> tuple[str | None, str | None]:
+        metadata_reads.append(path)
+        return ("Walliams, David", "Demon Dentist")
+
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(
+            filename="Walliams, David - Demon Dentist.epub",
+            author="Walliams, David",
+            title="Demon Dentist",
+        ),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=recording_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.skipped and result.destination_path == existing
+    assert not result.cache_hit and result.preflight_skip
+    assert irc.sent == []
+    assert calls == []
+    assert metadata_reads == [existing]
+    assert existing.read_bytes() == b"old"
+    assert not repo.is_completed(network="undernet", channel="#Bookz", bot="bot1", pack_number=101)
+    assert repo.user_scores() == {}
+
+
+def test_download_candidate_backlog_skips_request_when_existing_destination(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    author_dir = tmp_path / "lib" / "Author"
+    author_dir.mkdir(parents=True)
+    existing = author_dir / "Author - Title.epub"
+    existing.write_bytes(b"old")
+    calls: list[str] = []
+
+    def recording_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        calls.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=tmp_path / "downloads",
+        mode="backlog",
+        author_dir=author_dir,
+        downloader=recording_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.skipped and result.destination_path == existing
+    assert not result.cache_hit
+    assert irc.sent == []
+    assert calls == []
+    assert existing.read_bytes() == b"old"
+    assert not repo.is_completed(network="undernet", channel="#Bookz", bot="bot1", pack_number=101)
+    assert repo.user_scores() == {}
+
+
+def test_download_candidate_does_not_skip_mismatched_existing_identity(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    downloads = tmp_path / "downloads"
+    existing = downloads / "Author" / "Author - Title.epub"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+    calls: list[str] = []
+
+    def recording_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        calls.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=recording_download,
+        metadata_reader=lambda p: ("Other Author", "Other Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    new_destination = downloads / "Other Author" / "Other Author - Other Title.epub"
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+    assert calls == ["raw.epub"]
+    assert result.success and not result.skipped and result.destination_path == new_destination
+    assert new_destination.read_bytes() == b"new"
+    assert existing.read_bytes() == b"old"
+
+
+def test_download_candidate_falls_through_when_pre_request_check_raises(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    loop = downloads / "Author"
+    loop.symlink_to(loop)
+    calls: list[str] = []
+
+    def recording_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        calls.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=recording_download,
+        metadata_reader=lambda p: ("Safe Author", "Safe Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+    assert calls == ["raw.epub"]
+    assert result.success and not result.skipped
+    assert result.destination_path == downloads / "Safe Author" / "Safe Author - Safe Title.epub"
+
+
+def test_download_candidate_falls_through_when_existing_candidate_destination_is_directory(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    cfg = replace(cfg, retry=replace(cfg.retry, pack_retries=0))
+    downloads = tmp_path / "downloads"
+    existing = downloads / "Author" / "Author - Title.epub"
+    existing.mkdir(parents=True)
+    calls: list[str] = []
+
+    def recording_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        calls.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=recording_download,
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+    assert calls == ["raw.epub"]
+    assert not result.success and existing.is_dir()
+
+
+def test_download_candidate_post_transfer_collision_uses_existing_metadata(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    downloads = tmp_path / "downloads"
+    existing = downloads / "Author" / "Author - Title.epub"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+
+    def fake_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def read_meta(path: Path) -> tuple[str | None, str | None]:
+        if path == existing:
+            return ("Other Author", "Other Title")
+        return ("Author", "Title")
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=fake_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+    assert result.success and result.skipped
+    assert result.author == "Other Author" and result.title == "Other Title"
+    assert existing.read_bytes() == b"old"
+
+
+def test_download_candidate_pre_request_skip_preserves_completed_record_with_changed_filename(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    rec = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Other.epub", "Other Author", "Other Title"))
+    done = tmp_path / "done.epub"
+    done.write_bytes(b"done")
+    repo.mark_completed(rec.id, done)
+    downloads = tmp_path / "downloads"
+    existing = downloads / "Author" / "Author - Title.epub"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.skipped and result.destination_path == existing
+    assert irc.sent == []
+    stored = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Author - Title.epub", "Author", "Title"))
+    assert stored.status == "completed"
+    assert stored.filename == "Other.epub"
+    assert stored.destination_path == str(done)
+    assert stored.attempts == 0
+
+
+def test_download_candidate_pre_request_skip_preserves_failed_record(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    rec = repo.get_or_create(PackSpec("undernet", "#Bookz", "bot1", 101, "Other.epub", "Other Author", "Other Title"))
+    repo.mark_failed(rec.id, "no DCC offer received")
+    downloads = tmp_path / "downloads"
+    existing = downloads / "Author" / "Author - Title.epub"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        metadata_reader=lambda p: ("Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.skipped and result.preflight_skip
+    assert irc.sent == []
+    with sqlite3.connect(cfg.database.path) as connection:
+        row = connection.execute("SELECT status, last_error, filename FROM packs").fetchone()
+    assert row == ("failed", "no DCC offer received", "Other.epub")
+
+
+def test_download_candidate_does_not_skip_title_match_with_author_mismatch(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    downloads = tmp_path / "downloads"
+    existing = downloads / "Author" / "Author - Title.epub"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+    calls: list[str] = []
+
+    def recording_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        calls.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=recording_download,
+        metadata_reader=lambda p: ("Other Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    new_destination = downloads / "Other Author" / "Other Author - Title.epub"
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+    assert calls == ["raw.epub"]
+    assert result.success and not result.skipped and result.destination_path == new_destination
+    assert new_destination.read_bytes() == b"new"
+    assert existing.read_bytes() == b"old"
+
+
+def test_download_candidate_pre_request_skip_title_only_identity_match(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    downloads = tmp_path / "downloads"
+    existing = downloads / "Unknown Author" / "Unknown Author - Title.epub"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+    calls: list[str] = []
+
+    def recording_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        calls.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(filename="Title.epub", author=None, title="Title"),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=recording_download,
+        metadata_reader=lambda p: (None, "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.skipped and result.preflight_skip
+    assert result.destination_path == existing
+    assert irc.sent == [] and calls == []
+    assert existing.read_bytes() == b"old"
+
+
+def test_download_candidate_does_not_skip_title_only_candidate_with_existing_author(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    downloads = tmp_path / "downloads"
+    existing = downloads / "Unknown Author" / "Unknown Author - Title.epub"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+    calls: list[str] = []
+
+    def recording_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        calls.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(filename="Title.epub", author=None, title="Title"),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=recording_download,
+        metadata_reader=lambda p: ("Existing Author", "Title"),
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    new_destination = downloads / "Existing Author" / "Existing Author - Title.epub"
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+    assert calls == ["raw.epub"]
+    assert result.success and not result.skipped and result.destination_path == new_destination
+    assert new_destination.read_bytes() == b"new"
+    assert existing.read_bytes() == b"old"
+
+
+def test_download_candidate_does_not_skip_missing_existing_author_for_named_candidate(tmp_path):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    downloads = tmp_path / "downloads"
+    existing = downloads / "Author" / "Author - Title.epub"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+    calls: list[str] = []
+
+    def recording_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        calls.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+
+    def read_meta(path: Path) -> tuple[str | None, str | None]:
+        if path == existing:
+            return (None, "Title")
+        return ("Author", "Title")
+
+    result = download_candidate(
+        candidate(),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=recording_download,
+        metadata_reader=read_meta,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert irc.sent == [("undernet", "bot1", "xdcc send #101")]
+    assert calls == ["raw.epub"]
+    assert result.success and result.skipped and not result.preflight_skip
+    assert result.author == "Author" and result.title == "Title"
+    assert existing.read_bytes() == b"old"
+
+
+def test_download_candidate_pre_request_skip_matches_multi_creator_metadata(tmp_path, monkeypatch):
+    cfg, irc, repo, pacer, ft = make_env(tmp_path)
+    downloads = tmp_path / "downloads"
+    existing = downloads / "David Walliams & Tony Ross" / "David Walliams & Tony Ross - Demon Dentist.epub"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"old")
+    calls: list[str] = []
+
+    def recording_download(offer: DccOffer, dest: Path, idle: float) -> Path:
+        calls.append(offer.filename)
+        dest.mkdir(parents=True, exist_ok=True)
+        path = dest / ".tmp.part"
+        path.write_bytes(b"new")
+        return path
+
+    monkeypatch.setattr(
+        "bookarr.runner.read_metadata_creators",
+        lambda p: (("Walliams, David", "Tony Ross"), "Demon Dentist"),
+    )
+    irc.script = lambda n, t, text: irc.events.append(
+        IrcMessage("undernet", "bot1", "bookarr", "DCC SEND raw.epub 127.0.0.1 5000 4")
+    )
+    result = download_candidate(
+        candidate(
+            filename="David Walliams & Tony Ross - Demon Dentist.epub",
+            author="David Walliams & Tony Ross",
+            title="Demon Dentist",
+        ),
+        config=cfg,
+        irc=irc,
+        repository=repo,
+        pacer=pacer,
+        destination_dir=downloads,
+        mode="search",
+        downloader=recording_download,
+        clock=ft.clock,
+        sleeper=ft.sleeper,
+    )
+    assert result.success and result.skipped and result.preflight_skip
+    assert result.destination_path == existing
+    assert irc.sent == [] and calls == []
+    assert existing.read_bytes() == b"old"
